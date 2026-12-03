@@ -20,8 +20,7 @@ Built as a static site plus Netlify Functions, with Netlify Blobs for storage.
 
 Every page, server-rendered posts included, loads `/hw-events.js`, except the
 draft preview (it opens in a blank tab) and the not-found pages (`404.html` and
-post-page's own, which a malformed link such as `//p/<id>` reaches; the mask
-below would not cover its id). It is HintWise's first-party analytics script
+post-page's own, which a malformed link such as `//p/<id>` reaches). It is HintWise's first-party analytics script
 (claude-built-apps `platform/src/analytics/hw-events.js`, copied unchanged;
 `test/analytics.test.mjs` pins its sha256), as app `paste-md`. Visits are
 counted for HintWise's own analytics, with no cookie and nothing kept in the
@@ -36,7 +35,12 @@ Nothing is sent under Global Privacy Control or Do Not Track. Events go to
 
 The tag carries `data-mask="/p/"`: a post id is 12 random base64url characters,
 too plain for the script's id rule, so the mask makes it always send a post's
-address as `/p/:id`, never the id.
+address as `/p/:id`, never the id. The script makes the path canonical before
+the mask (runs of `/` become one, `%70` is `p`, everything from an encoded
+slash on is `:id`) and matches the mask in any letter case, so `//p/<id>`,
+`/P/<id>` and `/%70/<id>` are sent as `/p/:id` too (`test/analytics.test.mjs`
+runs the script on these). Leaving the tag off the not-found pages is now a
+second guard, not the only one.
 
 Visitors read the same on the sign-in page (`index.html`), in the privacy note
 under the sign-in card (`#privacy`); `test/analytics.test.mjs` checks that it
