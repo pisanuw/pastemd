@@ -120,7 +120,7 @@ you can do via Bearer token.
 | POST   | `/api/auth/api-token`            | cookie   | Issue a 365-day Bearer token for the caller  |
 | POST   | `/api/auth/logout`               | none     | Clear the session cookie                     |
 | GET    | `/api/auth/google/start`         | none     | Begin Google OAuth                           |
-| POST   | `/api/auth/magic-link/request`   | none     | Email a one-time sign-in link                |
+| POST   | `/api/auth/magic-link/request`   | none     | Email a one-time sign-in link (rate-limited) |
 | GET    | `/api/posts`                     | required | List the caller's own posts                  |
 | POST   | `/api/posts`                     | required | Create a new post                            |
 | GET    | `/api/posts/:id`                 | none     | Fetch a post (returns metadata if pwd-gated) |
@@ -177,3 +177,9 @@ test/             — node:test unit tests
 - `users` — keyed by email
 - `posts` — keyed by post id; per-user index under `user_posts`
 - `login_tokens` — magic link JTI records (single-use)
+- `rate_limits` — one key per accepted sign-in link request,
+  `email/<hash>/<ms>-<id>` and `ip/<hash>/<ms>-<id>` (HMAC-SHA256 keyed with
+  `JWT_SECRET`, never the address or IP), deleted when older than a day
+  (`lib/rate-limit.mjs`). Limits: 3 per 15 minutes and 10 per day per address,
+  10 per 15 minutes and 50 per day per client IP (IPv6 by /64). Over a limit the
+  request gets 429 with `Retry-After`; if the store fails, 503 (fail closed).

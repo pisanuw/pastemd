@@ -9,6 +9,9 @@ const ERROR_MESSAGES = {
   "link-already-used": "This sign-in link has already been used. Please request a new one.",
 };
 
+const TOO_MANY =
+  "Too many sign-in link requests. Please wait a few minutes and try again, or sign in with Google.";
+
 function showAlert(msg) {
   const el = document.getElementById("alert");
   el.textContent = msg;
@@ -40,11 +43,12 @@ document.getElementById("magic-form").addEventListener("submit", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email }),
     });
-    const data = await res.json();
+    // An answer that is not JSON (a proxy's error page) is not a network error.
+    const data = await res.json().catch(() => ({}));
     if (res.ok) {
       location.href = `/email-sent.html?email=${encodeURIComponent(email)}`;
     } else {
-      showAlert(data.error || "Failed to send sign-in email.");
+      showAlert(data.error || (res.status === 429 ? TOO_MANY : "Failed to send sign-in email."));
       btn.disabled = false;
       btn.textContent = "Send magic link";
     }

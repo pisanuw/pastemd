@@ -13,4 +13,5 @@ export {
   PKCE_COOKIE, getGoogleAuthMode, makePkcePair, supabaseAuthorizeUrl, exchangeSupabaseCode,
   verifiedGoogleEmail, supabaseDisplayName, ensurePlatformProfile,
 } from "./lib/supabase.mjs";
+export { limitMagicLinkRequest, clientIp } from "./lib/rate-limit.mjs";
 export { createPost, getPost, deletePost, getUserPosts, getAllPosts, incrementPostViews, getPostViewsBatch } from "./lib/posts-store.mjs";

@@ -23,6 +23,7 @@ import {
   sendEmail,
   PKCE_COOKIE, getGoogleAuthMode, makePkcePair, supabaseAuthorizeUrl, exchangeSupabaseCode,
   verifiedGoogleEmail, supabaseDisplayName, ensurePlatformProfile,
+  limitMagicLinkRequest, clientIp,
 } from "./utils.mjs";
 
 const FN = "auth";
@@ -53,7 +54,7 @@ async function getOrCreateUser(email, name = "") {
   return { user, isNew };
 }
 
-export default async function handler(req) {
+export default async function handler(req, context) {
   const subPath = new URL(req.url).pathname.replace(/^\/api\/auth\/?/, "");
   log("info", FN, "request", { method: req.method, path: subPath });
 
@@ -236,6 +237,20 @@ export default async function handler(req) {
     if (!email) return errorResponse(400, "A valid email address is required.");
 
     const name = (body.name || "").trim().slice(0, MAX_TITLE_LEN);
+
+    // Per address and per client IP, before any token is written or email sent
+    // (lib/rate-limit.mjs). The answer is the same whether or not the address
+    // has an account.
+    const limit = await limitMagicLinkRequest({ email, ip: clientIp(req, context) });
+    if (!limit.ok) {
+      log(limit.status === 503 ? "error" : "warn", FN, "magic link request refused", {
+        status: limit.status,
+        reason: limit.reason,
+      });
+      return jsonResponse(limit.status, { error: limit.error }, {
+        "Retry-After": String(limit.retryAfter),
+      });
+    }
 
     const jti = generateId();
     const loginTokens = getDb("login_tokens");
