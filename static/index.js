@@ -45,7 +45,7 @@ document.getElementById("magic-form").addEventListener("submit", async (e) => {
     });
     // An answer that is not JSON (a proxy's error page) is not a network error,
     // and only the server's own success answer means an email is on its way.
-    const data = await res.json().catch(() => ({}));
+    const data = (await res.json().catch(() => null)) || {};
     if (res.ok && data.success) {
       location.href = `/email-sent.html?email=${encodeURIComponent(email)}`;
     } else {

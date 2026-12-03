@@ -256,9 +256,10 @@ export default async function handler(req, context) {
     }
 
     // From here, a failure on our side gives the request back to the limiter
-    // (limit.release), so retries during an outage are not counted. Resend
-    // refusing the message itself (400, 422: usually the address) stays
-    // counted, so a refund cannot be used to hammer Resend.
+    // (limit.release), so retries during an outage are not counted: a failed
+    // token write, a network error, a Resend 5xx or no Resend key. Any 4xx
+    // from Resend stays counted (it refused the message, is rate limiting us,
+    // or our key is refused), so calls to Resend stay bounded while it refuses.
     const sendFailed = async (reason, refund) => {
       if (refund) await limit.release();
       log("error", FN, "magic link not sent", { reason, refunded: refund });
@@ -297,7 +298,8 @@ export default async function handler(req, context) {
     }
 
     if (!sendResult.ok) {
-      return sendFailed(sendResult.error, ![400, 422].includes(sendResult.status));
+      const status = sendResult.status ?? 0;
+      return sendFailed(sendResult.error, status === 0 || status >= 500);
     }
 
     return jsonResponse(200, { success: true, message: "Check your email for a sign-in link." });

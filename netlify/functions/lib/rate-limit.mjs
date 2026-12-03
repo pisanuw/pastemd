@@ -16,11 +16,12 @@
  * `<bucket>/<15-digit ms timestamp>-<random id>` (the same suffix in every
  * bucket), and keys sort by time. A request is accepted when, in every bucket
  * and window, fewer than `max` keys sort before its own: the earliest keys win,
- * so parallel requests fill the free slots and no more. Before counting, it
- * waits until settleMs after its own timestamp, and a request whose own writes
- * took longer than settleMs - skewMs gives up (503); so every key that sorts
- * before a request and is ever accepted is already written when that request
- * counts. (A later request cannot get an earlier key: it starts after the
+ * so parallel requests fill the free slots and no more. A request takes its
+ * timestamp just before its writes (after a first listing that refuses at once
+ * when a bucket is already full). Before counting, it waits until settleMs
+ * after that timestamp, and a request whose own writes took longer than
+ * settleMs - skewMs gives up (503); so every key that sorts before a request
+ * and is ever accepted is already written when that request counts. (A later request cannot get an earlier key: it starts after the
  * earlier one's timestamp plus settleMs, less any clock skew.)
  * A refused request deletes its keys again. Keys older than a day are deleted
  * when their bucket is next used (an unused bucket's keys stay until a later
@@ -227,13 +228,19 @@ function secondsUntilAllowed(times, limits, now) {
   return wait > 0 ? Math.max(1, wait) : 0;
 }
 
-/** null when every bucket has room for this request, else the refusal. */
-function judge(lists, buckets, now) {
+/**
+ * null when every bucket has room for this request, else the refusal. Counts
+ * the keys that sort before the request's own, or with `everyKey` (before it
+ * has one) every key in the window.
+ */
+function judge(lists, buckets, now, everyKey = false) {
   let personal = 0;
   let site = 0;
   const tripped = [];
   buckets.forEach((b, i) => {
-    const before = lists[i].filter((key) => key < b.own).map(keyTime);
+    const before = (
+      everyKey ? lists[i] : lists[i].filter((key) => key < b.own)
+    ).map(keyTime);
     const wait = secondsUntilAllowed(before, b.limits, now);
     if (!wait) return;
     tripped.push(b.kind);
@@ -287,8 +294,8 @@ function judge(lists, buckets, now) {
  * The answers never depend on whether the address has an account: the users
  * store is not read, and the 429 text is the same for every per-client limit.
  */
-export async function limitMagicLinkRequest({ email, ip, now = Date.now() }) {
-  const suffix = `${String(now).padStart(15, "0")}-${generateId()}`;
+export async function limitMagicLinkRequest({ email, ip }) {
+  let now = Date.now();
   let store;
   let buckets;
   let lists;
@@ -308,20 +315,19 @@ export async function limitMagicLinkRequest({ email, ip, now = Date.now() }) {
         b.kind === "site"
           ? "site/all"
           : `${b.kind}/${hashForKey(b.kind, b.value)}`;
-      return {
-        kind: b.kind,
-        limits: MAGIC_LINK_LIMITS[b.kind],
-        bucket,
-        own: `${bucket}/${suffix}`,
-      };
+      return { kind: b.kind, limits: MAGIC_LINK_LIMITS[b.kind], bucket };
     });
     store = getDb(RATE_LIMIT_STORE);
 
     // 1. Already over a limit? Then write nothing.
-    const early = judge(await listAll(store, buckets), buckets, now);
+    const early = judge(await listAll(store, buckets), buckets, now, true);
     if (early) return early;
 
-    // 2. Count this request in every bucket.
+    // 2. Count this request in every bucket. Its timestamp is taken here, so
+    // the deadline below covers the writes only, not the first listing.
+    now = Date.now();
+    const suffix = `${String(now).padStart(15, "0")}-${generateId()}`;
+    for (const b of buckets) b.own = `${b.bucket}/${suffix}`;
     const at = new Date(now).toISOString();
     const results = await Promise.allSettled(
       buckets.map((b) => store.setJSON(b.own, { at })),

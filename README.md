@@ -201,13 +201,15 @@ test/             — node:test unit tests
     the hash an HMAC-SHA256 keyed with `JWT_SECRET`, never an address or IP.
     Without `JWT_SECRET` no link is sent (503). Rotating it starts every count
     from zero.
-  - Counting: each request writes its own key, waits until 1.5 s after its
-    timestamp, then is accepted only if fewer than the limit sort before its
-    key in every bucket (the earliest keys win). A sign-in link request
-    therefore takes about 1.5 s longer. A refused request deletes its keys,
+  - Counting: each request writes its own key, timestamped just before the
+    write (after a first listing that refuses at once when a bucket is full),
+    waits until 1.5 s after that timestamp, then is accepted only if fewer
+    than the limit sort before its key in every bucket (the earliest keys
+    win). A sign-in link request therefore takes about 1.5 s longer. A refused request deletes its keys,
     and so does an accepted one whose link could not be sent for a reason on
-    our side (token write, network, Resend 5xx, 429 or a missing key); Resend
-    refusing the message itself (400, 422) stays counted.
+    our side (token write, network, Resend 5xx or a missing key). Any 4xx
+    from Resend (it refused the message, is rate limiting, or refused our key)
+    stays counted, so calls to Resend stay bounded while it refuses.
   - Assumption: `list` on a strongly consistent store sees every write that
     completed before it. If Netlify's service did not hold to that, the
     limits could be exceeded by the requests in flight at once, not without

@@ -18,10 +18,11 @@ process.env.RESEND_API_KEY = "re_test_key_not_real";
 const rl = await import("../netlify/functions/lib/rate-limit.mjs");
 const authHandler = (await import("../netlify/functions/auth.mjs")).default;
 
-// The in-memory store answers at once, so a short settle time is enough; the
-// write deadline (settleMs - skewMs = 215 ms) is generous so that a busy test
-// machine does not fail requests. Tests of timing set their own.
-const FAST = { settleMs: 15, skewMs: -200 };
+// The in-memory store answers at once, so a short settle time is enough, with
+// the write deadline equal to it (no clock skew in one process). Tests that run
+// requests in parallel freeze the clock (atTime) or set their own timing.
+const FAST = { settleMs: 15, skewMs: 0 };
+const PRODUCTION = { settleMs: 1500, skewMs: 250 };
 rl.setRateLimitTimingForTests(FAST);
 
 const URL_REQUEST = "http://localhost:8888/api/auth/magic-link/request";
@@ -492,9 +493,11 @@ describe("magic-link request — per-client limits", () => {
 
 describe("magic-link request — parallel requests", () => {
   it("a burst of 12 for one address on an empty bucket sends exactly 3", async () => {
-    const results = await Promise.all(
-      Array.from({ length: 12 }, (_, i) =>
-        request("burst@example.com", `198.18.0.${i + 1}`),
+    const results = await atTime(T0, () =>
+      Promise.all(
+        Array.from({ length: 12 }, (_, i) =>
+          request("burst@example.com", `198.18.0.${i + 1}`),
+        ),
       ),
     );
     const statuses = results.map((r) => r.status);
@@ -511,10 +514,9 @@ describe("magic-link request — parallel requests", () => {
   });
 
   it("two parallel requests (a double click) both go through", async () => {
-    const results = await Promise.all([
-      request("dbl@example.com"),
-      request("dbl@example.com"),
-    ]);
+    const results = await atTime(T0, () =>
+      Promise.all([request("dbl@example.com"), request("dbl@example.com")]),
+    );
     assert.deepEqual(
       results.map((r) => r.status),
       [200, 200],
@@ -560,6 +562,40 @@ describe("magic-link request — parallel requests", () => {
       const emailKeys = rateKeys().filter((k) => k.startsWith("email/"));
       assert.equal(emailKeys.length, already + accepted, label);
     }
+  });
+
+  it("at production timing, with store calls of up to 300 ms: exactly the free slots", async () => {
+    rl.setRateLimitTimingForTests(PRODUCTION);
+    await prefill(emailBucket("prod@example.com"), [Date.now() - MIN]);
+    slowRateStore({ get: 300, list: 300, setJSON: 300, delete: 300 });
+    const results = await Promise.all(
+      Array.from({ length: 12 }, async (_, i) => {
+        await sleep(Math.random() * 20);
+        return request("prod@example.com", `198.18.1.${i + 1}`);
+      }),
+    );
+    const statuses = results.map((r) => r.status);
+    assert.equal(statuses.filter((s) => s === 200).length, 2, `${statuses}`);
+    assert.equal(statuses.filter((s) => s === 429).length, 10, `${statuses}`);
+    assert.equal(sent.length, 2);
+  });
+
+  it("slow listings do not count against the write deadline", async () => {
+    rl.setRateLimitTimingForTests({ settleMs: 60, skewMs: 0 });
+    useStores((name, store) =>
+      name === rl.RATE_LIMIT_STORE
+        ? {
+            ...store,
+            list: async (opts) => {
+              await sleep(80);
+              return store.list(opts);
+            },
+          }
+        : store,
+    );
+    const res = await request("lists@example.com");
+    assert.equal(res.status, 200);
+    assert.equal(sent.length, 1);
   });
 
   it("a request whose writes outlast the settle time fails closed and leaves no key", async () => {
@@ -733,8 +769,7 @@ describe("magic-link request — a failure on our side is not counted", () => {
       throw new TypeError("fetch failed");
     },
     "Resend 500": resend(500, { message: "internal" }),
-    "Resend 429 (quota)": resend(429, { message: "daily_quota_exceeded" }),
-    "Resend 403 (bad key)": resend(403, { message: "invalid_api_key" }),
+    "Resend 503": resend(503, { message: "unavailable" }),
   };
   for (const [label, answer] of Object.entries(ourSide)) {
     it(`${label}: 500, and the request is given back`, async () => {
@@ -765,13 +800,36 @@ describe("magic-link request — a failure on our side is not counted", () => {
     assert.equal(rateKeys().length, 0);
   });
 
-  it("Resend refusing the message (422) stays counted", async () => {
-    resendAnswer = resend(422, { message: "invalid `to` field" });
-    for (let i = 0; i < 3; i++)
-      assert.equal((await request("walt@example.com")).status, 500);
-    assert.equal((await request("walt@example.com")).status, 429);
-    assert.equal(rateKeys().filter((k) => k.startsWith("email/")).length, 3);
-  });
+  const stayCounted = {
+    "Resend refusing the message (422)": resend(422, {
+      message: "invalid `to` field",
+    }),
+    "Resend rate limiting (429)": resend(429, {
+      message: "daily_quota_exceeded",
+    }),
+    "Resend refusing our key (403)": resend(403, {
+      message: "invalid_api_key",
+    }),
+  };
+  for (const [label, answer] of Object.entries(stayCounted)) {
+    it(`${label}: 500, and the request stays counted, so Resend is called 3 times, not 10`, async () => {
+      let calls = 0;
+      resendAnswer = () => {
+        calls += 1;
+        return answer();
+      };
+      const statuses = [];
+      for (let i = 0; i < 10; i++) {
+        statuses.push((await request("walt@example.com")).status);
+      }
+      assert.deepEqual(
+        statuses,
+        [500, 500, 500, 429, 429, 429, 429, 429, 429, 429],
+      );
+      assert.equal(calls, 3);
+      assert.equal(rateKeys().filter((k) => k.startsWith("email/")).length, 3);
+    });
+  }
 
   it("the login token write failing: 500, no email, given back", async () => {
     useStores((name, store) =>
@@ -976,12 +1034,19 @@ describe("sign-in page (static/index.js) on a refused request", () => {
     for (const body of [
       "<html>Wi-Fi login</html>",
       JSON.stringify({ ok: true }),
+      "null",
     ]) {
       const page = loadPage(() => new Response(body, { status: 200 }));
       await page.submit();
       assert.equal(page.location.href, "/", body);
       assert.equal(page.alert.textContent, "Failed to send sign-in email.");
     }
+  });
+
+  it("a failure with a JSON body of null shows the send failure, not a network error", async () => {
+    const page = loadPage(() => new Response("null", { status: 500 }));
+    await page.submit();
+    assert.equal(page.alert.textContent, "Failed to send sign-in email.");
   });
 
   it("an accepted request still goes to the email-sent page", async () => {
