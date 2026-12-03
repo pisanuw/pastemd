@@ -177,9 +177,44 @@ test/             — node:test unit tests
 - `users` — keyed by email
 - `posts` — keyed by post id; per-user index under `user_posts`
 - `login_tokens` — magic link JTI records (single-use)
-- `rate_limits` — one key per accepted sign-in link request,
-  `email/<hash>/<ms>-<id>` and `ip/<hash>/<ms>-<id>` (HMAC-SHA256 keyed with
-  `JWT_SECRET`, never the address or IP), deleted when older than a day
-  (`lib/rate-limit.mjs`). Limits: 3 per 15 minutes and 10 per day per address,
-  10 per 15 minutes and 50 per day per client IP (IPv6 by /64). Over a limit the
-  request gets 429 with `Retry-After`; if the store fails, 503 (fail closed).
+- `rate_limits` — the limits on `POST /api/auth/magic-link/request`
+  (`netlify/functions/lib/rate-limit.mjs`). Every request is counted, before
+  any token is written or email sent, in these buckets:
+
+  | Bucket | Counted by | Limit |
+  | ------ | ---------- | ----- |
+  | `email` | the address without a `+tag`, and for Gmail without dots (the email still goes to the address as typed) | 3 per 15 minutes, 10 per day |
+  | `ip` | the client's IPv4 address (also written IPv4-mapped), or its IPv6 /64 | 10 per 15 minutes, 50 per day |
+  | `ip48` | an IPv6 client's /48 | 30 per 15 minutes, 150 per day |
+  | `site` | every request | 100 per hour, 300 per day |
+
+  Over a per-client limit the request gets 429 with `Retry-After`; over the
+  site ceiling, 503 with `Retry-After`, saying email sign-in is paused and
+  Google sign-in works. A request with no client IP (never on Netlify today)
+  skips the IP buckets and logs an error.
+
+  - Keys: `<bucket>/<hash>/<ms>-<id>` (`site/all/<ms>-<id>` for the ceiling),
+    the hash an HMAC-SHA256 keyed with `JWT_SECRET`, never an address or IP.
+    Without `JWT_SECRET` no link is sent (503). Rotating it starts every count
+    from zero.
+  - Counting: each request writes its own key, waits until 1.5 s after its
+    timestamp, then is accepted only if fewer than the limit sort before its
+    key in every bucket (the earliest keys win). A sign-in link request
+    therefore takes about 1.5 s longer. A refused request deletes its keys,
+    and so does an accepted one whose link could not be sent for a reason on
+    our side (token write, network, Resend 5xx, 429 or a missing key); Resend
+    refusing the message itself (400, 422) stays counted.
+  - Assumption: `list` on a strongly consistent store sees every write that
+    completed before it. If Netlify's service did not hold to that, the
+    limits could be exceeded by the requests in flight at once, not without
+    bound.
+  - Old keys: a bucket's keys older than a day are deleted when that bucket
+    is next used. Keys of a bucket never used again (a one-time visitor's
+    address and IP) stay until a later sweep, which does not exist yet.
+  - If the store fails, no link is sent (503, fail closed).
+  - Trade-offs: anyone can use up an address's requests (3 refuse its owner
+    for up to 15 minutes, 10 for up to a day; a link already sent still works,
+    and Google sign-in stays open). A flood from many addresses or networks
+    can pause email sign-in for everyone until the site window passes (up to
+    an hour, or a day at the daily ceiling); Google sign-in keeps working. The
+    numbers are constants at the top of `lib/rate-limit.mjs`.

@@ -32,8 +32,10 @@ export function createMemoryDb() {
       async delete(key) {
         map.delete(key);
       },
-      async list() {
-        const blobs = [...map.keys()].map((key) => ({ key }));
+      async list({ prefix = "" } = {}) {
+        const blobs = [...map.keys()]
+          .filter((key) => key.startsWith(prefix))
+          .map((key) => ({ key }));
         return { blobs };
       },
     };

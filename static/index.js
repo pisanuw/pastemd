@@ -10,7 +10,7 @@ const ERROR_MESSAGES = {
 };
 
 const TOO_MANY =
-  "Too many sign-in link requests. Please wait a few minutes and try again, or sign in with Google.";
+  "Too many sign-in link requests. A link already sent still works for 15 minutes after it was sent. Please wait a few minutes and try again, or sign in with Google.";
 
 function showAlert(msg) {
   const el = document.getElementById("alert");
@@ -43,9 +43,10 @@ document.getElementById("magic-form").addEventListener("submit", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email }),
     });
-    // An answer that is not JSON (a proxy's error page) is not a network error.
+    // An answer that is not JSON (a proxy's error page) is not a network error,
+    // and only the server's own success answer means an email is on its way.
     const data = await res.json().catch(() => ({}));
-    if (res.ok) {
+    if (res.ok && data.success) {
       location.href = `/email-sent.html?email=${encodeURIComponent(email)}`;
     } else {
       showAlert(data.error || (res.status === 429 ? TOO_MANY : "Failed to send sign-in email."));
