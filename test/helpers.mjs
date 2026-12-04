@@ -7,7 +7,8 @@ import { setDbFactory } from "../netlify/functions/lib/db.mjs";
 
 /**
  * Create a fresh in-memory store map and inject it as the DB factory.
- * Returns a reset function to call between tests.
+ * Returns a reset function to call between tests, the stores, and the store
+ * factory (to wrap, for example to make a store fail).
  */
 export function createMemoryDb() {
   const stores = new Map();
@@ -31,8 +32,10 @@ export function createMemoryDb() {
       async delete(key) {
         map.delete(key);
       },
-      async list() {
-        const blobs = [...map.keys()].map((key) => ({ key }));
+      async list({ prefix = "" } = {}) {
+        const blobs = [...map.keys()]
+          .filter((key) => key.startsWith(prefix))
+          .map((key) => ({ key }));
         return { blobs };
       },
     };
@@ -45,6 +48,7 @@ export function createMemoryDb() {
       stores.clear();
     },
     stores,
+    getStore,
   };
 }
 

@@ -20,8 +20,7 @@ Built as a static site plus Netlify Functions, with Netlify Blobs for storage.
 
 Every page, server-rendered posts included, loads `/hw-events.js`, except the
 draft preview (it opens in a blank tab) and the not-found pages (`404.html` and
-post-page's own, which a malformed link such as `//p/<id>` reaches; the mask
-below would not cover its id). It is HintWise's first-party analytics script
+post-page's own, which a malformed link such as `//p/<id>` reaches). It is HintWise's first-party analytics script
 (claude-built-apps `platform/src/analytics/hw-events.js`, copied unchanged;
 `test/analytics.test.mjs` pins its sha256), as app `paste-md`. Visits are
 counted for HintWise's own analytics, with no cookie and nothing kept in the
@@ -36,7 +35,12 @@ Nothing is sent under Global Privacy Control or Do Not Track. Events go to
 
 The tag carries `data-mask="/p/"`: a post id is 12 random base64url characters,
 too plain for the script's id rule, so the mask makes it always send a post's
-address as `/p/:id`, never the id.
+address as `/p/:id`, never the id. The script makes the path canonical before
+the mask (runs of `/` become one, `%70` is `p`, everything from an encoded
+slash on is `:id`) and matches the mask in any letter case, so `//p/<id>`,
+`/P/<id>` and `/%70/<id>` are sent as `/p/:id` too (`test/analytics.test.mjs`
+runs the script on these). Leaving the tag off the not-found pages is now a
+second guard, not the only one.
 
 Visitors read the same on the sign-in page (`index.html`), in the privacy note
 under the sign-in card (`#privacy`); `test/analytics.test.mjs` checks that it
@@ -120,7 +124,7 @@ you can do via Bearer token.
 | POST   | `/api/auth/api-token`            | cookie   | Issue a 365-day Bearer token for the caller  |
 | POST   | `/api/auth/logout`               | none     | Clear the session cookie                     |
 | GET    | `/api/auth/google/start`         | none     | Begin Google OAuth                           |
-| POST   | `/api/auth/magic-link/request`   | none     | Email a one-time sign-in link                |
+| POST   | `/api/auth/magic-link/request`   | none     | Email a one-time sign-in link (rate-limited) |
 | GET    | `/api/posts`                     | required | List the caller's own posts                  |
 | POST   | `/api/posts`                     | required | Create a new post                            |
 | GET    | `/api/posts/:id`                 | none     | Fetch a post (returns metadata if pwd-gated) |
@@ -177,3 +181,46 @@ test/             — node:test unit tests
 - `users` — keyed by email
 - `posts` — keyed by post id; per-user index under `user_posts`
 - `login_tokens` — magic link JTI records (single-use)
+- `rate_limits` — the limits on `POST /api/auth/magic-link/request`
+  (`netlify/functions/lib/rate-limit.mjs`). Every request is counted, before
+  any token is written or email sent, in these buckets:
+
+  | Bucket | Counted by | Limit |
+  | ------ | ---------- | ----- |
+  | `email` | the address without a `+tag`, and for Gmail without dots (the email still goes to the address as typed) | 3 per 15 minutes, 10 per day |
+  | `ip` | the client's IPv4 address (also written IPv4-mapped), or its IPv6 /64 | 10 per 15 minutes, 50 per day |
+  | `ip48` | an IPv6 client's /48 | 30 per 15 minutes, 150 per day |
+  | `site` | every request | 100 per hour, 300 per day |
+
+  Over a per-client limit the request gets 429 with `Retry-After`; over the
+  site ceiling, 503 with `Retry-After`, saying email sign-in is paused and
+  Google sign-in works. A request with no client IP (never on Netlify today)
+  skips the IP buckets and logs an error.
+
+  - Keys: `<bucket>/<hash>/<ms>-<id>` (`site/all/<ms>-<id>` for the ceiling),
+    the hash an HMAC-SHA256 keyed with `JWT_SECRET`, never an address or IP.
+    Without `JWT_SECRET` no link is sent (503). Rotating it starts every count
+    from zero.
+  - Counting: each request writes its own key, timestamped just before the
+    write (after a first listing that refuses at once when a bucket is full),
+    waits until 1.5 s after that timestamp, then is accepted only if fewer
+    than the limit sort before its key in every bucket (the earliest keys
+    win). A sign-in link request therefore takes about 1.5 s longer. A refused request deletes its keys,
+    and so does an accepted one whose link could not be sent for a reason on
+    our side (token write, network, Resend 5xx or a missing key). Any 4xx
+    from Resend (it refused the message, is rate limiting, or refused our key)
+    stays counted, so calls to Resend stay bounded while it refuses.
+  - Assumption: `list` on a strongly consistent store sees every write that
+    completed before it. If Netlify's service did not hold to that, the
+    limits could be exceeded by the requests in flight at once, not without
+    bound.
+  - Old keys: a bucket's keys older than a day are deleted when that bucket
+    is next used. Keys of a bucket never used again (a one-time visitor's
+    address and IP) stay until a later sweep, which does not exist yet.
+  - If the store fails, no link is sent (503, fail closed).
+  - Trade-offs: anyone can use up an address's requests (3 refuse its owner
+    for up to 15 minutes, 10 for up to a day; a link already sent still works,
+    and Google sign-in stays open). A flood from many addresses or networks
+    can pause email sign-in for everyone until the site window passes (up to
+    an hour, or a day at the daily ceiling); Google sign-in keeps working. The
+    numbers are constants at the top of `lib/rate-limit.mjs`.

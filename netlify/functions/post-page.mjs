@@ -57,8 +57,9 @@ const ANALYTICS_TAG = `
 // (12 random base64url characters, generateId) is too plain for hw-events.js's
 // id rule, so the mask makes the script always send /p/<id> as /p/:id.
 // { analytics: false } leaves the tag out, for the not-found pages: a malformed
-// link (//p/<id>, /p//<id>) reaches this function too, and there the mask does
-// not match, so the script would send the raw id.
+// link (//p/<id>, /p//<id>) reaches this function too. The current script makes
+// the path canonical before the mask, so it would send /p/:id there as well;
+// leaving the tag out is a second guard.
 export function shell(title, ogDescription, bodyAttrs, inner, { analytics = true } = {}) {
   return `<!DOCTYPE html>
 <html lang="en">

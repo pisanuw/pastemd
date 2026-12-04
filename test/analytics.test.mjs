@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import vm from "node:vm";
 
 const PAGES = [
   "index.html",
@@ -17,7 +18,7 @@ const PAGES = [
 const TAG =
   '<script defer src="/hw-events.js" data-app="paste-md" data-mask="/p/"></script>';
 const HW_EVENTS_SHA256 =
-  "d2833162b9f18f9f2fdb36dbd62440c13ee26c6600200d8e55ad32b907f00633";
+  "60a5d0f1b298e7e2d9f2d64108bdc6a4543488d6abb60d5f3cb6506d20eba9ff";
 
 test("hw-events.js is the platform's copy, byte for byte", () => {
   const js = readFileSync(new URL("../hw-events.js", import.meta.url));
@@ -38,13 +39,66 @@ for (const page of PAGES) {
   });
 }
 
-// 404.html carries no tag: a mistyped post link (/P/<id>, /<id>) lands there
+// 404.html carries no tag: a mistyped post link (/<id>, /x/<id>) lands there
 // with its id in the path, where data-mask="/p/" does not match. (//p/<id> and
 // /p//<id> do not: they reach post-page.mjs, whose not-found page carries no
 // tag either; test/post-page.test.mjs.)
 test("404.html does not load hw-events.js", () => {
   const html = readFileSync(new URL("../404.html", import.meta.url), "utf8");
   assert.equal(html.includes("hw-events"), false);
+});
+
+// Run the copied script in a bare page with PasteMD's tag and return the path
+// its first pageview sends.
+async function pathSent(pathname) {
+  const sent = [];
+  const windowListeners = {};
+  const attrs = { "data-app": "paste-md", "data-mask": "/p/" };
+  const page = {
+    document: {
+      currentScript: { getAttribute: (name) => attrs[name] ?? null },
+      visibilityState: "visible",
+      referrer: "",
+      addEventListener() {},
+    },
+    navigator: { sendBeacon: (url, blob) => sent.push(blob) > 0 },
+    location: {
+      pathname,
+      hostname: "paste-md.hintwise.org",
+      href: `https://paste-md.hintwise.org${pathname}`,
+    },
+    history: {},
+    addEventListener: (type, fn) => (windowListeners[type] = fn),
+    Blob,
+    URL,
+    setTimeout,
+    clearTimeout,
+  };
+  page.window = page;
+  vm.runInContext(
+    readFileSync(new URL("../hw-events.js", import.meta.url), "utf8"),
+    vm.createContext(page),
+  );
+  windowListeners.pagehide();
+  const events = (
+    await Promise.all(sent.map(async (blob) => JSON.parse(await blob.text())))
+  ).flatMap((body) => body.e);
+  return events.find((e) => e.n === "pageview").p;
+}
+
+test("hw-events.js sends a post's address as /p/:id, however the link is written", async () => {
+  const id = "AbCdEf123456";
+  for (const path of [
+    `/p/${id}`,
+    `/P/${id}`,
+    `//p/${id}`,
+    `/p//${id}`,
+    `/%70/${id}`,
+    `/p/${id.slice(0, 6)}%2F${id.slice(6)}`,
+  ]) {
+    assert.equal(await pathSent(path), "/p/:id", path);
+  }
+  assert.equal(await pathSent("/dashboard.html"), "/dashboard.html");
 });
 
 test("server-rendered post pages load hw-events.js once, in <head>, with /p/ masked", async () => {

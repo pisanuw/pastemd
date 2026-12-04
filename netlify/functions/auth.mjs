@@ -23,6 +23,7 @@ import {
   sendEmail,
   PKCE_COOKIE, getGoogleAuthMode, makePkcePair, supabaseAuthorizeUrl, exchangeSupabaseCode,
   verifiedGoogleEmail, supabaseDisplayName, ensurePlatformProfile,
+  limitMagicLinkRequest, clientIp,
 } from "./utils.mjs";
 
 const FN = "auth";
@@ -53,7 +54,7 @@ async function getOrCreateUser(email, name = "") {
   return { user, isNew };
 }
 
-export default async function handler(req) {
+export default async function handler(req, context) {
   const subPath = new URL(req.url).pathname.replace(/^\/api\/auth\/?/, "");
   log("info", FN, "request", { method: req.method, path: subPath });
 
@@ -235,36 +236,70 @@ export default async function handler(req) {
     const email = validateEmail(body.email || "");
     if (!email) return errorResponse(400, "A valid email address is required.");
 
-    const name = (body.name || "").trim().slice(0, MAX_TITLE_LEN);
+    // A name that is not a string is ignored, as if none were given.
+    const name = typeof body.name === "string" ? body.name.trim().slice(0, MAX_TITLE_LEN) : "";
 
-    const jti = generateId();
-    const loginTokens = getDb("login_tokens");
-    await loginTokens.setJSON(jti, {
-      email,
-      used: false,
-      created_at: new Date().toISOString(),
-    });
+    // Per address, per client IP and site-wide, before any token is written or
+    // email sent (lib/rate-limit.mjs). The answer is the same whether or not
+    // the address has an account.
+    const ip = clientIp(req, context);
+    if (!ip) log("error", FN, "no client IP on a sign-in link request: per-IP limits skipped");
+    const limit = await limitMagicLinkRequest({ email, ip });
+    if (!limit.ok) {
+      log(limit.status === 503 ? "error" : "warn", FN, "magic link request refused", {
+        status: limit.status,
+        reason: limit.reason,
+      });
+      return jsonResponse(limit.status, { error: limit.error }, {
+        "Retry-After": String(limit.retryAfter),
+      });
+    }
 
-    const token = createToken({ id: "magic", email, name, purpose: "magic_link", jti }, "15m");
-    const appUrl = getAppUrl(req);
-    const link = `${appUrl}/api/auth/magic-link/verify?token=${encodeURIComponent(token)}`;
+    // From here, a failure on our side gives the request back to the limiter
+    // (limit.release), so retries during an outage are not counted: a failed
+    // token write, a network error, a Resend 5xx or no Resend key. Any 4xx
+    // from Resend stays counted (it refused the message, is rate limiting us,
+    // or our key is refused), so calls to Resend stay bounded while it refuses.
+    const sendFailed = async (reason, refund) => {
+      if (refund) await limit.release();
+      log("error", FN, "magic link not sent", { reason, refunded: refund });
+      return errorResponse(500, "Failed to send sign-in email. Please try again.");
+    };
 
-    log("info", FN, "magic link generated", { email });
+    let sendResult;
+    try {
+      const jti = generateId();
+      const loginTokens = getDb("login_tokens");
+      await loginTokens.setJSON(jti, {
+        email,
+        used: false,
+        created_at: new Date().toISOString(),
+      });
 
-    const sendResult = await sendEmail({
-      to: email,
-      subject: "Your PasteMD sign-in link",
-      html: `
-        <p>Sign in to PasteMD by clicking the link below:</p>
-        <p><a href="${link}">Sign in to PasteMD</a></p>
-        <p>This link expires in 15 minutes and can only be used once.</p>
-        <p>If you didn't request this, you can safely ignore this email.</p>
-      `,
-      text: `Sign in to PasteMD: ${link}\n\nThis link expires in 15 minutes and can only be used once.`,
-    });
+      const token = createToken({ id: "magic", email, name, purpose: "magic_link", jti }, "15m");
+      const appUrl = getAppUrl(req);
+      const link = `${appUrl}/api/auth/magic-link/verify?token=${encodeURIComponent(token)}`;
+
+      log("info", FN, "magic link generated", { email });
+
+      sendResult = await sendEmail({
+        to: email,
+        subject: "Your PasteMD sign-in link",
+        html: `
+          <p>Sign in to PasteMD by clicking the link below:</p>
+          <p><a href="${link}">Sign in to PasteMD</a></p>
+          <p>This link expires in 15 minutes and can only be used once.</p>
+          <p>If you didn't request this, you can safely ignore this email.</p>
+        `,
+        text: `Sign in to PasteMD: ${link}\n\nThis link expires in 15 minutes and can only be used once.`,
+      });
+    } catch (err) {
+      return sendFailed(err?.message || String(err), true);
+    }
 
     if (!sendResult.ok) {
-      return errorResponse(500, "Failed to send sign-in email. Please try again.");
+      const status = sendResult.status ?? 0;
+      return sendFailed(sendResult.error, status === 0 || status >= 500);
     }
 
     return jsonResponse(200, { success: true, message: "Check your email for a sign-in link." });
