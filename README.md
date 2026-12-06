@@ -9,7 +9,9 @@ Built as a static site plus Netlify Functions, with Netlify Blobs for storage.
 ## Features
 
 - Sign in with Google OAuth or emailed magic link
-- Paste Markdown, or upload `.md` / `.docx` (Word → Markdown conversion)
+- Paste Markdown, upload `.md` / `.docx` (Word → Markdown conversion), or drop
+  a file onto the text box; every upload outcome (file name and size, characters
+  loaded, or the error) prints next to the upload link
 - Server-side Markdown rendering + HTML sanitization
 - Optional password protection per post
 - Dashboard to view/delete your posts
@@ -65,7 +67,8 @@ Netlify does not apply `[[headers]]` to a function's response.
 ```bash
 npm install
 npm run dev          # netlify dev on http://localhost:8888
-npm test             # node --test
+npm test             # node --test (test/upload.test.mjs drives Playwright's Chromium
+                     # when it is installed, and skips with the reason when not)
 npm run lint
 ```
 
