@@ -1,5 +1,24 @@
 /* dashboard.js — authenticated user dashboard */
 
+// Page-level guard: any script error or unhandled promise rejection prints in
+// #post-alert, so a failure shows on a phone with no developer tools.
+function showPageError(prefix, detail) {
+  const el = document.getElementById("post-alert");
+  if (!el) return;
+  el.textContent = `${prefix}: ${detail}`;
+  el.className = "alert alert-error";
+}
+window.addEventListener("error", (e) => {
+  // Script errors only; a failed image or script load has no message.
+  if (!e.message) return;
+  const where = e.filename ? ` (${e.filename.split("/").pop()}:${e.lineno})` : "";
+  showPageError("Something went wrong on this page", `${e.message}${where}`);
+});
+window.addEventListener("unhandledrejection", (e) => {
+  const r = e.reason;
+  showPageError("Something went wrong on this page", (r && (r.message || String(r))) || "unknown error");
+});
+
 let currentUser = null;
 
 function formatDate(iso) {
@@ -126,56 +145,166 @@ document.getElementById("api-token-btn").addEventListener("click", async (e) => 
   }
 });
 
-// File upload → populate textarea (.md and .docx supported)
+// File upload → populate textarea (.md and .docx supported).
+// The label's for= opens the picker; there is no click handler on it. A second
+// activation in the same tap (the old fileInput.click()) makes WebKit, which is
+// Safari and every browser on iOS, replace the open picker's chooser while the
+// picker still answers to the old one, so the picked file was dropped and no
+// change event fired. Every outcome below prints in #file-status.
+const MAX_TEXT_BYTES = 1_000_000; // the post limit, MAX_CONTENT_BYTES in netlify/functions/posts.mjs
+const MAX_DOCX_BYTES = 10 * 1024 * 1024; // MAX_FILE_BYTES in netlify/functions/convert.mjs
+const TEXT_NAME = /\.(md|markdown|txt)$/i;
+const DOCX_NAME = /\.docx$/i;
+const DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const fileInput = document.getElementById("post-file");
-document.querySelector('label[for="post-file"]').addEventListener("click", () => fileInput.click());
-fileInput.addEventListener("change", async () => {
-  const file = fileInput.files[0];
-  if (!file) return;
+const fileStatus = document.getElementById("file-status");
+const contentEl = document.getElementById("post-content");
 
-  document.getElementById("file-name").textContent = file.name;
-  document.getElementById("images-stripped-notice").classList.add("hidden");
+function setFileStatus(msg, isError = false) {
+  fileStatus.textContent = msg;
+  fileStatus.classList.toggle("is-error", isError);
+}
 
-  if (/\.docx$/i.test(file.name)) {
-    // Word document: send to server for conversion
-    document.getElementById("file-converting").classList.remove("hidden");
-    try {
-      const formData = new FormData();
-      formData.append("file", file);
-      const res = await fetch("/api/convert/docx", { method: "POST", body: formData });
-      if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
-        showPostAlert(d.error || "Failed to convert Word document.");
-        document.getElementById("file-name").textContent = "";
-        return;
-      }
-      const { markdown, title, imagesStripped } = await res.json();
-      document.getElementById("post-content").value = markdown;
-      const titleEl = document.getElementById("post-title");
-      if (!titleEl.value) {
-        titleEl.value = title || file.name.replace(/\.docx$/i, "").replace(/[-_]/g, " ");
-      }
-      if (imagesStripped) {
-        document.getElementById("images-stripped-notice").classList.remove("hidden");
-      }
-      window.hintwise?.track("file_imported", { kind: "docx" });
-    } catch {
-      showPostAlert("Network error converting Word document. Please try again.");
-      document.getElementById("file-name").textContent = "";
-    } finally {
-      document.getElementById("file-converting").classList.add("hidden");
+// Decimal units, as the post limit is stated: 1 MB is 1,000,000 bytes.
+function formatBytes(n) {
+  const short = (x) => String(Number(x.toFixed(1)));
+  if (n < 1000) return `${n} bytes`;
+  if (n < 1_000_000) return `${short(n / 1000)} KB`;
+  return `${short(n / 1_000_000)} MB`;
+}
+
+// "Yasam_Krizleri_-_Bir_Sohbet.md" → "Yasam Krizleri Bir Sohbet": - and _ become spaces,
+// runs of spaces become one.
+function titleFromFileName(name) {
+  return name
+    .replace(/\.(md|markdown|txt|docx)$/i, "")
+    .replace(/[-_]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function fillTitleFrom(name) {
+  const titleEl = document.getElementById("post-title");
+  if (!titleEl.value) titleEl.value = titleFromFileName(name);
+}
+
+function fileKind(file) {
+  if (DOCX_NAME.test(file.name) || file.type === DOCX_TYPE) return "docx";
+  if (TEXT_NAME.test(file.name) || file.type === "text/markdown" || file.type === "text/plain") return "md";
+  return null;
+}
+
+async function importDocx(file) {
+  document.getElementById("file-converting").classList.remove("hidden");
+  try {
+    const formData = new FormData();
+    formData.append("file", file);
+    const res = await fetch("/api/convert/docx", { method: "POST", body: formData });
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      const msg = d.error || `Failed to convert Word document (HTTP ${res.status}).`;
+      showPostAlert(msg);
+      setFileStatus(`${file.name}: ${msg}`, true);
+      return;
     }
-  } else {
-    // Markdown file: read directly
-    const reader = new FileReader();
-    reader.onload = (e) => { document.getElementById("post-content").value = e.target.result; };
-    reader.readAsText(file);
-    window.hintwise?.track("file_imported", { kind: "md" });
+    const { markdown, title, imagesStripped } = await res.json();
+    contentEl.value = markdown;
     const titleEl = document.getElementById("post-title");
-    if (!titleEl.value) {
-      titleEl.value = file.name.replace(/\.(md|markdown)$/i, "").replace(/[-_]/g, " ");
+    if (!titleEl.value) titleEl.value = title || titleFromFileName(file.name);
+    if (imagesStripped) {
+      document.getElementById("images-stripped-notice").classList.remove("hidden");
     }
+    setFileStatus(`Loaded ${markdown.length.toLocaleString()} characters from ${file.name}`);
+    window.hintwise?.track("file_imported", { kind: "docx" });
+  } catch (err) {
+    const msg = `Network error converting Word document (${err?.message || err}). Please try again.`;
+    showPostAlert(msg);
+    setFileStatus(`${file.name}: ${msg}`, true);
+  } finally {
+    document.getElementById("file-converting").classList.add("hidden");
   }
+}
+
+function readTextFile(file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    const text = typeof reader.result === "string" ? reader.result : "";
+    contentEl.value = text;
+    fillTitleFrom(file.name);
+    setFileStatus(`Loaded ${text.length.toLocaleString()} characters from ${file.name}`);
+    window.hintwise?.track("file_imported", { kind: "md" });
+  };
+  const failed = (what) => () => {
+    const err = reader.error;
+    const detail = err ? `${err.name}: ${err.message}` : "no error details";
+    setFileStatus(`Could not read ${file.name} (${what}): ${detail}`, true);
+  };
+  reader.onerror = failed("read error");
+  reader.onabort = failed("read aborted");
+  try {
+    reader.readAsText(file);
+  } catch (err) {
+    setFileStatus(`Could not read ${file.name}: ${err?.name || "Error"}: ${err?.message || err}`, true);
+  }
+}
+
+// One path for a picked file and a dropped one.
+function importFile(file) {
+  document.getElementById("images-stripped-notice").classList.add("hidden");
+  if (!file) {
+    setFileStatus("No file was picked.", true);
+    return;
+  }
+  setFileStatus(`${file.name} (${formatBytes(file.size)})`);
+  const kind = fileKind(file);
+  if (!kind) {
+    setFileStatus(
+      `${file.name} is not a supported file type${file.type ? ` (${file.type})` : ""}. Pick a .md or .docx file.`,
+      true,
+    );
+    return;
+  }
+  if (file.size === 0) {
+    setFileStatus(`${file.name} is empty (0 bytes). Nothing to load.`, true);
+    return;
+  }
+  const max = kind === "docx" ? MAX_DOCX_BYTES : MAX_TEXT_BYTES;
+  if (file.size > max) {
+    setFileStatus(
+      `${file.name} is too large: ${file.size.toLocaleString()} bytes; the limit is ${max.toLocaleString()} bytes (${formatBytes(max)}).`,
+      true,
+    );
+    return;
+  }
+  if (kind === "docx") importDocx(file);
+  else readTextFile(file);
+}
+
+fileInput.addEventListener("change", () => {
+  const file = fileInput.files && fileInput.files[0];
+  // Clear the value so picking the same file again fires change again.
+  fileInput.value = "";
+  importFile(file);
+});
+// Fired where supported when the picker closes without a file.
+fileInput.addEventListener("cancel", () => {
+  setFileStatus("The file picker was closed without a file.", true);
+});
+
+// A file dropped onto the text box goes through the same path.
+const hasFiles = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
+contentEl.addEventListener("dragover", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "copy";
+  contentEl.classList.add("textarea-drop");
+});
+contentEl.addEventListener("dragleave", () => contentEl.classList.remove("textarea-drop"));
+contentEl.addEventListener("drop", (e) => {
+  contentEl.classList.remove("textarea-drop");
+  if (!hasFiles(e)) return; // dropped text: the browser inserts it as usual
+  e.preventDefault();
+  importFile(e.dataTransfer.files[0]);
 });
 
 // Preview button — renders markdown server-side and opens result in a new tab
@@ -249,7 +378,7 @@ document.getElementById("post-form").addEventListener("submit", async (e) => {
 
       // Reset form
       document.getElementById("post-form").reset();
-      document.getElementById("file-name").textContent = "";
+      setFileStatus("");
 
       // Reload post list
       document.getElementById("posts-loading").classList.remove("hidden");
