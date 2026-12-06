@@ -33,9 +33,10 @@
 
         <div class="form-group">
           <div class="file-row">
+            <!-- Visually hidden, not display:none: the label alone opens it, by tap or keyboard (static/dashboard.js). -->
+            <input type="file" id="post-file" accept=".md,.markdown,.docx,text/markdown,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document" class="visually-hidden">
             <label for="post-file" class="file-pick">Upload .md or .docx file</label>
-            <input type="file" id="post-file" accept=".md,.markdown,.docx,text/markdown,text/plain,application/vnd.openxmlformats-officedocument.wordprocessingml.document" class="hidden">
-            <span id="file-name"></span>
+            <span id="file-status" class="file-status" role="status" aria-live="polite"></span>
             <span id="file-converting" class="hidden muted text-xs">Converting…</span>
           </div>
           <div id="images-stripped-notice" class="alert alert-success hidden mb-075">

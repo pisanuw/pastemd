@@ -292,7 +292,9 @@ textarea { min-height: 320px; font-family: "SFMono-Regular", Consolas, "Liberati
 
 /* File input row */
 .file-row {
+  position: relative;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: .75rem;
   margin-bottom: .5rem;
@@ -334,7 +336,30 @@ textarea { min-height: 320px; font-family: "SFMono-Regular", Consolas, "Liberati
 .card-title { margin: 0 0 1.25rem; font-size: 1.2rem; }
 .card-title-tight { margin-bottom: .5rem; }
 .card-intro { margin: 0 0 1rem; color: var(--muted); font-size: .9rem; }
-.file-pick { margin: 0; cursor: pointer; color: var(--accent); }
+.file-pick { margin: 0; cursor: pointer; color: var(--accent); -webkit-user-select: none; user-select: none; }
+/* The file input is hidden from sight but not display:none, so its label
+   opens it on every browser (iOS included) and it still takes keyboard focus;
+   the label shows that focus. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+.visually-hidden:focus-visible + .file-pick {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+.file-status { overflow-wrap: anywhere; }
+.file-status.is-error { color: var(--danger); font-weight: 500; }
+.textarea-drop { outline: 2px dashed var(--accent); outline-offset: 2px; }
 .field-hint { margin: .35rem 0 0; font-size: .8rem; color: var(--muted); }
 .form-actions { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; }
 .token-box p { margin: 0 0 .5rem; }
