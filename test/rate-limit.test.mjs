@@ -21,7 +21,11 @@ const authHandler = (await import("../netlify/functions/auth.mjs")).default;
 // The in-memory store answers at once, so a short settle time is enough, with
 // the write deadline equal to it (no clock skew in one process). Tests that run
 // requests in parallel freeze the clock (atTime) or set their own timing.
-const FAST = { settleMs: 15, skewMs: 0 };
+// 50 ms, not 15: with the browser tests running beside this file, a write
+// sometimes took longer than 15 ms, the request gave up (503) and was not
+// counted, so a later one that should get 429 got 200 (RPML.F-3; 2 runs in 5
+// on 10 December 2026). The file takes about 17 s instead of 11.
+const FAST = { settleMs: 50, skewMs: 0 };
 const PRODUCTION = { settleMs: 1500, skewMs: 250 };
 rl.setRateLimitTimingForTests(FAST);
 
