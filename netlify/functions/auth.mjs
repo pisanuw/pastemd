@@ -257,12 +257,19 @@ export default async function handler(req, context) {
 
     // From here, a failure on our side gives the request back to the limiter
     // (limit.release), so retries during an outage are not counted: a failed
-    // token write, a network error, a Resend 5xx or no Resend key. Any 4xx
+    // token write, a network error, no answer from Resend in time
+    // (lib/email.mjs, RESEND_TIMEOUT_MS), a Resend 5xx or no Resend key. Any 4xx
     // from Resend stays counted (it refused the message, is rate limiting us,
     // or our key is refused), so calls to Resend stay bounded while it refuses.
-    const sendFailed = async (reason, refund) => {
+    const sendFailed = async (reason, refund, timedOut = false) => {
       if (refund) await limit.release();
       log("error", FN, "magic link not sent", { reason, refunded: refund });
+      if (timedOut) {
+        return errorResponse(
+          504,
+          "The email service did not answer in time, so no sign-in email was sent. Please try again.",
+        );
+      }
       return errorResponse(500, "Failed to send sign-in email. Please try again.");
     };
 
@@ -299,7 +306,7 @@ export default async function handler(req, context) {
 
     if (!sendResult.ok) {
       const status = sendResult.status ?? 0;
-      return sendFailed(sendResult.error, status === 0 || status >= 500);
+      return sendFailed(sendResult.error, status === 0 || status >= 500, sendResult.timedOut);
     }
 
     return jsonResponse(200, { success: true, message: "Check your email for a sign-in link." });
