@@ -19,7 +19,7 @@ import {
   getDb,
   getGoogleClientId, getGoogleClientSecret, getAdminEmails, getAppUrl,
   log,
-  generateId, validateEmail, safeJson,
+  generateId, validateEmail, normalizeVerifiedEmail, safeJson,
   sendEmail,
   PKCE_COOKIE, getGoogleAuthMode, makePkcePair, supabaseAuthorizeUrl, exchangeSupabaseCode,
   verifiedGoogleEmail, supabaseDisplayName, ensurePlatformProfile,
@@ -100,9 +100,14 @@ export default async function handler(req, context) {
       return fail("google-auth-failed");
     }
 
-    const email = validateEmail(verifiedGoogleEmail(session.user) || "");
-    if (!email) {
+    const verified = verifiedGoogleEmail(session.user);
+    if (!verified) {
       log("warn", FN, "supabase user has no Google-verified email");
+      return fail("google-auth-failed");
+    }
+    const email = normalizeVerifiedEmail(verified);
+    if (!email) {
+      log("warn", FN, "Google-verified address refused by the address check", { email: verified });
       return fail("google-auth-failed");
     }
 
@@ -210,9 +215,11 @@ export default async function handler(req, context) {
     }
 
     const googleUser = await userRes.json();
-    const email = validateEmail(googleUser.email);
+    const email = normalizeVerifiedEmail(googleUser.email);
     if (!email) {
-      log("warn", FN, "google user has no valid email");
+      log("warn", FN, "google user has no valid email", {
+        email: typeof googleUser.email === "string" ? googleUser.email : "",
+      });
       return redirectResponse("/?error=google-auth-failed");
     }
 
@@ -256,20 +263,17 @@ export default async function handler(req, context) {
     }
 
     // From here, a failure on our side gives the request back to the limiter
-    // (limit.release), so retries during an outage are not counted: a failed
-    // token write, a network error, no answer from Resend in time
-    // (lib/email.mjs, RESEND_TIMEOUT_MS), a Resend 5xx or no Resend key. Any 4xx
-    // from Resend stays counted (it refused the message, is rate limiting us,
-    // or our key is refused), so calls to Resend stay bounded while it refuses.
-    const sendFailed = async (reason, refund, timedOut = false) => {
+    // (limit.release), so retries during an outage are not counted, but only
+    // when no email can have gone out: a failed token write, a network error,
+    // a Resend 5xx or no Resend key. Any 4xx from Resend stays counted (it
+    // refused the message, is rate limiting us, or our key is refused), so
+    // calls to Resend stay bounded while it refuses. No answer from Resend in
+    // time (lib/email.mjs, RESEND_TIMEOUT_MS) also stays counted: Resend may
+    // still send that message, and giving it back would lift every limit, the
+    // site ceiling included, for as long as Resend is slow.
+    const sendFailed = async (reason, refund) => {
       if (refund) await limit.release();
       log("error", FN, "magic link not sent", { reason, refunded: refund });
-      if (timedOut) {
-        return errorResponse(
-          504,
-          "The email service did not answer in time, so no sign-in email was sent. Please try again.",
-        );
-      }
       return errorResponse(500, "Failed to send sign-in email. Please try again.");
     };
 
@@ -304,9 +308,16 @@ export default async function handler(req, context) {
       return sendFailed(err?.message || String(err), true);
     }
 
+    if (sendResult.timedOut) {
+      log("error", FN, "magic link send timed out; counted", { reason: sendResult.error });
+      return errorResponse(
+        504,
+        "The email service is slow to answer. A sign-in link may still arrive in the next few minutes; check your inbox before asking again.",
+      );
+    }
     if (!sendResult.ok) {
       const status = sendResult.status ?? 0;
-      return sendFailed(sendResult.error, status === 0 || status >= 500, sendResult.timedOut);
+      return sendFailed(sendResult.error, status === 0 || status >= 500);
     }
 
     return jsonResponse(200, { success: true, message: "Check your email for a sign-in link." });

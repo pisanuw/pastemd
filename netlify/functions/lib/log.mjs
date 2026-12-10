@@ -8,8 +8,13 @@
 
 const ADDRESS_FIELDS = new Set(["email", "to", "admin"]);
 
-/** "ann@example.com" → "a***@example.com"; anything without a local part → "***". */
+/**
+ * "ann@example.com" → "a***@example.com"; anything without a local part →
+ * "***". A list (Resend's `to` for the admins' notice) is masked address by
+ * address, so the line names no mix of two of them.
+ */
 export function maskEmail(value) {
+  if (Array.isArray(value)) return value.map(maskEmail);
   const s = String(value ?? "");
   const at = s.lastIndexOf("@");
   if (at < 1) return "***";

@@ -39,6 +39,22 @@ export function validateEmail(email) {
 }
 
 /**
+ * An address Google has verified (the Google sign-in paths), trimmed and
+ * lowercased, or null. No sign-in link is sent to it and the limiter does not
+ * count it, so the odd spellings validateEmail refuses cannot split a count
+ * here, and refusing a verified address would only lock its owner out (a
+ * Unicode domain, for one). So it keeps the check it always had, with the
+ * same length bound first, which keeps that pattern's run short.
+ */
+export function normalizeVerifiedEmail(email) {
+  if (!email || typeof email !== "string") return null;
+  const trimmed = email.trim().toLowerCase();
+  if (trimmed.length > MAX_EMAIL_LENGTH) return null;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
  * Hash a plaintext password. Returns { hash, salt } as hex strings.
  */
 export function hashPassword(password) {

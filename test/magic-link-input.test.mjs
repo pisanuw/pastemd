@@ -16,7 +16,7 @@ process.env.APP_URL = "http://localhost:8888";
 process.env.RESEND_API_KEY = "re_test_key_not_real";
 
 const rl = await import("../netlify/functions/lib/rate-limit.mjs");
-const { validateEmail, MAX_EMAIL_LENGTH } =
+const { validateEmail, normalizeVerifiedEmail, MAX_EMAIL_LENGTH } =
   await import("../netlify/functions/lib/utils-core.mjs");
 const { maskEmail, log } = await import("../netlify/functions/lib/log.mjs");
 const { RESEND_TIMEOUT_MS } =
@@ -147,6 +147,49 @@ describe("TR-paste-md-1: the length is bounded before the pattern", () => {
   });
 });
 
+describe("RPF2.1-2: an address Google verified keeps the old check, bounded", () => {
+  it("accepts what Google verified, also with Unicode, trimmed and lowercased", () => {
+    assert.equal(normalizeVerifiedEmail(" User@Müller.de "), "user@müller.de");
+    assert.equal(
+      normalizeVerifiedEmail("jöhn@example.com"),
+      "jöhn@example.com",
+    );
+    assert.equal(normalizeVerifiedEmail("ann@example.com"), "ann@example.com");
+    // validateEmail, for typed addresses, refuses both.
+    assert.equal(validateEmail("user@müller.de"), null);
+    assert.equal(validateEmail("jöhn@example.com"), null);
+  });
+
+  it("refuses what the old check refused, and anything over 254 before the pattern", () => {
+    for (const bad of [
+      "",
+      "a@b",
+      "no-at.example.com",
+      "a b@example.com",
+      "a@@example.com",
+    ]) {
+      assert.equal(normalizeVerifiedEmail(bad), null, bad);
+    }
+    assert.equal(
+      normalizeVerifiedEmail(addressOfLength(254)),
+      addressOfLength(254),
+    );
+    assert.equal(normalizeVerifiedEmail(addressOfLength(255)), null);
+    const realTest = RegExp.prototype.test;
+    let patternRuns = 0;
+    RegExp.prototype.test = function (x) {
+      patternRuns += 1;
+      return realTest.call(this, x);
+    };
+    try {
+      assert.equal(normalizeVerifiedEmail(`a@${".".repeat(100_000)} x`), null);
+    } finally {
+      RegExp.prototype.test = realTest;
+    }
+    assert.equal(patternRuns, 0);
+  });
+});
+
 describe("TR-paste-md-2: only a plain address is accepted", () => {
   const odd = [
     "victim@gmail.com.", // a dot after the domain
@@ -260,37 +303,105 @@ describe("TR-paste-md-3: the send to Resend has a time limit", () => {
     assert.ok(RESEND_TIMEOUT_MS <= 5000);
   });
 
-  it("no answer in time: 504 with a clear message, and the request is given back", async () => {
-    resendAnswer = hang;
-    for (let i = 0; i < 5; i++) {
+  // Review round 1, RPF2.1-1: Resend may still send a message it was slow to
+  // answer for, so a timed-out request stays counted; six in a row for one
+  // address (3 per 15 minutes) reach Resend three times, never six.
+  it("no answer in time: 504 saying a link may still arrive, and the request stays counted", async () => {
+    let calls = 0;
+    resendAnswer = (init) => {
+      calls += 1;
+      return hang(init);
+    };
+    const statuses = [];
+    for (let i = 0; i < 6; i++) {
       const res = await request("bob@example.com");
-      assert.equal(res.status, 504, `try ${i + 1}`);
-      assert.equal(
-        (await res.json()).error,
-        "The email service did not answer in time, so no sign-in email was sent. Please try again.",
-      );
+      statuses.push(res.status);
+      if (i === 0) {
+        assert.equal(
+          (await res.json()).error,
+          "The email service is slow to answer. A sign-in link may still arrive in the next few minutes; check your inbox before asking again.",
+        );
+      }
     }
-    assert.deepEqual(rateKeys(), []);
+    assert.deepEqual(statuses, [504, 504, 504, 429, 429, 429]);
+    assert.equal(calls, 3);
+    assert.equal(emailKeys().length, 3);
     assert.ok(lines.some((l) => l.includes('"send timed out"')));
-    resendAnswer = ok;
-    assert.equal((await request("bob@example.com")).status, 200);
+    assert.ok(
+      lines.some((l) => l.includes("magic link send timed out; counted")),
+    );
   });
 
-  it("headers in time but the body hangs: the same 504, given back", async () => {
+  it("2xx headers, then the body stalls: sent (200) and counted; the body is not waited for", async () => {
+    let cancelled = 0;
     resendAnswer = (init) => {
-      const body = new ReadableStream({
-        start(controller) {
-          controller.enqueue(new TextEncoder().encode("{"));
-          init.signal.addEventListener("abort", () =>
-            controller.error(init.signal.reason),
-          );
-        },
-      });
-      queueMicrotask(timeUp);
-      return new Response(body, { status: 200 });
+      // Code that waited for this body would wait until the time limit, which
+      // the test lets run out after the handler had its chance to answer.
+      const mine = controllers.at(-1);
+      setTimeout(
+        () => mine.abort(new DOMException("timeout", "TimeoutError")),
+        0,
+      );
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"id":"'));
+            init.signal.addEventListener("abort", () =>
+              controller.error(init.signal.reason),
+            );
+          },
+          cancel() {
+            cancelled += 1;
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
     };
-    const res = await request("cat@example.com");
-    assert.equal(res.status, 504);
+    const statuses = [];
+    for (let i = 0; i < 6; i++) {
+      statuses.push((await request("cat@example.com")).status);
+    }
+    assert.deepEqual(statuses, [200, 200, 200, 429, 429, 429]);
+    assert.equal(sent.length, 3);
+    assert.equal(cancelled, 3);
+    assert.equal(emailKeys().length, 3);
+  });
+
+  // A refusal whose message never comes: the time limit ends the read, and
+  // the status alone decides, as for any other refusal.
+  const stalledRefusal = (status) => (init) => {
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"message":"'));
+        init.signal.addEventListener("abort", () =>
+          controller.error(init.signal.reason),
+        );
+      },
+    });
+    queueMicrotask(timeUp);
+    return new Response(body, { status });
+  };
+
+  it("a 5xx whose body stalls: 500, given back (nothing was sent)", async () => {
+    resendAnswer = stalledRefusal(503);
+    const res = await request("dan@example.com");
+    assert.equal(res.status, 500);
+    assert.deepEqual(rateKeys(), []);
+  });
+
+  it("a 4xx whose body stalls: 500, and it stays counted", async () => {
+    resendAnswer = stalledRefusal(422);
+    const res = await request("eve@example.com");
+    assert.equal(res.status, 500);
+    assert.equal(emailKeys().length, 1);
+  });
+
+  it("a 5xx answered at once is still given back (the nearest case)", async () => {
+    resendAnswer = () =>
+      new Response(JSON.stringify({ message: "internal" }), { status: 500 });
+    for (let i = 0; i < 4; i++) {
+      assert.equal((await request("fay@example.com")).status, 500);
+    }
     assert.deepEqual(rateKeys(), []);
   });
 
@@ -315,6 +426,18 @@ describe("TR-paste-md-4: the log keeps no whole address", () => {
     assert.equal(maskEmail("not an address"), "***");
     assert.equal(maskEmail("@example.com"), "***");
     assert.equal(maskEmail(undefined), "***");
+  });
+
+  it("a list of recipients is masked address by address (RPF2.1-7)", () => {
+    assert.deepEqual(maskEmail(["pisan@uw.edu", "yusuf.pisan@gmail.com"]), [
+      "p***@uw.edu",
+      "y***@gmail.com",
+    ]);
+    log("info", "t", "m", { to: ["ann@example.com", "bob@example.org"] });
+    assert.deepEqual(JSON.parse(lines.at(-1)).to, [
+      "a***@example.com",
+      "b***@example.org",
+    ]);
   });
 
   it("log masks the email, to and admin fields and leaves the rest", () => {
