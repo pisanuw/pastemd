@@ -152,10 +152,12 @@ document.getElementById("api-token-btn").addEventListener("click", async (e) => 
 // picker still answers to the old one, so the picked file was dropped and no
 // change event fired. Every outcome below prints in #file-status.
 // The post limit counts the UTF-8 bytes of the text (MAX_CONTENT_BYTES in
-// netlify/functions/posts.mjs), so it is checked on the text once read. A file
-// larger than twice that is not read at all: the readers below decode UTF-8 or,
-// after a byte-order mark, UTF-16, and UTF-16 takes at least 2 bytes for each
-// byte the same text takes in UTF-8.
+// netlify/functions/posts.mjs), so it is checked on the text once read, as the
+// text box will post it. A file larger than twice that is not read at all: the
+// readers below decode UTF-8 or, after a byte-order mark, UTF-16; UTF-16 takes
+// at most 2 bytes for each byte the same text takes in UTF-8, and the box's
+// LF for CRLF at most halves a UTF-8 file. (Only a UTF-16 file made mostly of
+// CRLF line ends could fit beyond that.)
 const MAX_TEXT_BYTES = 1_000_000;
 const MAX_TEXT_FILE_BYTES = 2 * MAX_TEXT_BYTES + 2;
 // A Word file goes to /api/convert/docx as the request body. Netlify answered
@@ -266,20 +268,29 @@ async function importDocx(file, id) {
 }
 
 const NOT_UTF8 =
-  "This file is not in UTF-8, so some characters were replaced with \uFFFD. Save it as UTF-8 and pick it again.";
+  "This file does not look like UTF-8 text: some bytes could not be read (shown as \uFFFD) or are NUL characters, as in UTF-16 without a byte-order mark. Save it as UTF-8 and pick it again.";
 
 function readTextFile(file, id) {
   const reader = new FileReader();
   reader.onload = () => {
     if (!isLatest(id)) return;
-    const text = typeof reader.result === "string" ? reader.result : "";
-    const garbled = text.includes("\uFFFD");
+    const read = typeof reader.result === "string" ? reader.result : "";
+    // A text box keeps line ends as LF (it turns CRLF and CR into LF), and
+    // Publish posts the box, so the text is counted the way it will post.
+    const text = read.replace(/\r\n?/g, "\n");
+    const garbled = text.includes("\uFFFD") || text.includes("\u0000");
     const bytes = utf8Bytes(text);
     if (bytes > MAX_TEXT_BYTES) {
       setFileStatus(
         `${file.name} is too large: its text is ${bytes.toLocaleString()} bytes in UTF-8; the post limit is ${MAX_TEXT_BYTES.toLocaleString()} bytes (${formatBytes(MAX_TEXT_BYTES)}).${garbled ? ` ${NOT_UTF8}` : ""}`,
         true,
       );
+      return;
+    }
+    // A file that is not text must not replace what is already in the box
+    // (a typed draft cannot be got back: Ctrl+Z does not undo a script's change).
+    if (garbled && contentEl.value) {
+      setFileStatus(`${file.name} was not loaded. ${NOT_UTF8} The text box is unchanged.`, true);
       return;
     }
     contentEl.value = text;
@@ -447,6 +458,10 @@ document.getElementById("post-form").addEventListener("submit", async (e) => {
 
       // Reset form
       document.getElementById("post-form").reset();
+      // An import still running (a slow Word conversion) must not refill the
+      // cleared form: it is no longer the latest.
+      latestImport++;
+      document.getElementById("file-converting").classList.add("hidden");
       setFileStatus("");
       document.getElementById("images-stripped-notice").classList.add("hidden");
 

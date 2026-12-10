@@ -53,6 +53,39 @@ let convertAnswer = async () => ({
   status: 200,
   body: { markdown: "FROM DOCX", title: "", imagesStripped: false },
 });
+const defaultConvert = convertAnswer;
+const held = () => {
+  let release;
+  const promise = new Promise((r) => (release = r));
+  return { promise, release };
+};
+const DOCX_MIME =
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+// In the page: flags for when the conversion's fetch has its headers
+// (__convertHeaders) and when its body has been read (__convertBody), so a
+// test waits for those instead of for time. What the page does next runs in
+// the microtasks that follow, before the next check of a condition.
+const watchConvert = (page) =>
+  page.evaluate(() => {
+    const real = window.fetch;
+    window.fetch = async (...args) => {
+      const res = await real(...args);
+      if (String(args[0]).includes("/api/convert/docx")) {
+        window.__convertHeaders = true;
+        const json = res.json.bind(res);
+        res.json = async () => {
+          try {
+            return await json();
+          } finally {
+            window.__convertBody = true;
+          }
+        };
+      }
+      return res;
+    };
+  });
+
 const server = createServer(async (req, res) => {
   const url = req.url.split("?")[0];
   if (url === "/api/auth/me") {
@@ -69,10 +102,21 @@ const server = createServer(async (req, res) => {
   }
   if (url === "/api/convert/docx") {
     for await (const chunk of req) void chunk; // read the upload
-    const { status, body, type = "application/json" } = await convertAnswer();
+    const {
+      status,
+      body,
+      type = "application/json",
+      holdBody, // a promise: send the headers and one byte, the rest once it settles
+    } = await convertAnswer();
     res.statusCode = status;
     res.setHeader("content-type", type);
-    return res.end(typeof body === "string" ? body : JSON.stringify(body));
+    const text = typeof body === "string" ? body : JSON.stringify(body);
+    if (holdBody) {
+      res.write(text.slice(0, 1));
+      await holdBody;
+      return res.end(text.slice(1));
+    }
+    return res.end(text);
   }
   if (url === "/hw-events.js") {
     res.setHeader("content-type", "text/javascript");
@@ -398,7 +442,7 @@ test(
       /^Loaded/.test(document.getElementById("file-status").textContent),
     );
     assert.deepEqual(await status(page), {
-      text: "Loaded 4 characters from latin.md. This file is not in UTF-8, so some characters were replaced with \uFFFD. Save it as UTF-8 and pick it again.",
+      text: "Loaded 4 characters from latin.md. This file does not look like UTF-8 text: some bytes could not be read (shown as \uFFFD) or are NUL characters, as in UTF-16 without a byte-order mark. Save it as UTF-8 and pick it again.",
       error: true,
     });
     assert.equal(await content(page), "A\uFFFD\uFFFDk");
@@ -416,7 +460,7 @@ test(
       ),
     );
     assert.deepEqual(await status(page), {
-      text: "latin-big.md is too large: its text is 3,000,000 bytes in UTF-8; the post limit is 1,000,000 bytes (1 MB). This file is not in UTF-8, so some characters were replaced with \uFFFD. Save it as UTF-8 and pick it again.",
+      text: "latin-big.md is too large: its text is 3,000,000 bytes in UTF-8; the post limit is 1,000,000 bytes (1 MB). This file does not look like UTF-8 text: some bytes could not be read (shown as \uFFFD) or are NUL characters, as in UTF-16 without a byte-order mark. Save it as UTF-8 and pick it again.",
       error: true,
     });
     assert.equal(await content(page), "");
@@ -531,6 +575,226 @@ test(
       await page.$eval("#file-converting", (el) => el.classList.contains("hidden")),
       true,
     );
+    await context.close();
+  },
+);
+
+test(
+  "RPF2.1-6: a conversion whose body arrives after a later pick changes nothing",
+  { skip },
+  async () => {
+    const { page, context } = await openDashboard();
+    await watchConvert(page);
+    const body = held();
+    convertAnswer = async () => ({
+      status: 200,
+      body: { markdown: "FROM DOCX", title: "Docx", imagesStripped: true },
+      holdBody: body.promise,
+    });
+    try {
+      await page.setInputFiles("#post-file", {
+        name: "slow.docx",
+        mimeType: DOCX_MIME,
+        buffer: Buffer.from("PK fake docx"),
+      });
+      // Past the check after the headers, now waiting for the body.
+      await page.waitForFunction(() => window.__convertHeaders === true);
+      await page.setInputFiles("#post-file", {
+        name: "quick.md",
+        mimeType: "text/markdown",
+        buffer: Buffer.from("FROM MD"),
+      });
+      await page.waitForFunction(() =>
+        /^Loaded/.test(document.getElementById("file-status").textContent),
+      );
+      body.release();
+      await page.waitForFunction(() => window.__convertBody === true);
+      assert.equal(await content(page), "FROM MD");
+      assert.equal((await status(page)).text, "Loaded 7 characters from quick.md");
+      assert.equal(await page.inputValue("#post-title"), "quick");
+      assert.equal(
+        await page.$eval("#images-stripped-notice", (el) =>
+          el.classList.contains("hidden"),
+        ),
+        true,
+      );
+    } finally {
+      convertAnswer = defaultConvert;
+    }
+    await context.close();
+  },
+);
+
+test(
+  "RPF2.1-6: a slow text read that finishes after a later pick changes nothing",
+  { skip },
+  async () => {
+    const { page, context } = await openDashboard();
+    // Hold the read of slow.md until the test lets it run; note when it ends.
+    await page.evaluate(() => {
+      const real = FileReader.prototype.readAsText;
+      FileReader.prototype.readAsText = function (file, ...rest) {
+        if (file.name !== "slow.md") return real.call(this, file, ...rest);
+        this.addEventListener("loadend", () => (window.__slowDone = true));
+        window.__releaseSlow = () => real.call(this, file, ...rest);
+      };
+    });
+    await page.setInputFiles("#post-file", {
+      name: "slow.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from("FROM SLOW"),
+    });
+    await page.waitForFunction(() => typeof window.__releaseSlow === "function");
+    await page.setInputFiles("#post-file", {
+      name: "quick.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from("FROM QUICK"),
+    });
+    await page.waitForFunction(() =>
+      /^Loaded/.test(document.getElementById("file-status").textContent),
+    );
+    await page.evaluate(() => window.__releaseSlow());
+    await page.waitForFunction(() => window.__slowDone === true);
+    assert.equal(await content(page), "FROM QUICK");
+    assert.equal(
+      (await status(page)).text,
+      "Loaded 10 characters from quick.md",
+    );
+    await context.close();
+  },
+);
+
+test(
+  "RPF2.1-5: a conversion that answers after Publish does not refill the cleared form",
+  { skip },
+  async () => {
+    const { page, context } = await openDashboard();
+    await watchConvert(page);
+    const answer = held();
+    convertAnswer = async () => {
+      await answer.promise;
+      return {
+        status: 200,
+        body: { markdown: "FROM DOCX", title: "Docx", imagesStripped: true },
+      };
+    };
+    try {
+      await page.setInputFiles("#post-file", {
+        name: "slow.docx",
+        mimeType: DOCX_MIME,
+        buffer: Buffer.from("PK fake docx"),
+      });
+      await page.fill("#post-title", "Typed");
+      await page.fill("#post-content", "typed text");
+      await page.click("#post-btn");
+      await page.waitForSelector("#success-box:not(.hidden)");
+      assert.equal(
+        await page.$eval("#file-converting", (el) =>
+          el.classList.contains("hidden"),
+        ),
+        true,
+      );
+      answer.release();
+      await page.waitForFunction(() => window.__convertHeaders === true);
+      assert.equal(await content(page), "");
+      assert.equal(await page.inputValue("#post-title"), "");
+      assert.equal((await status(page)).text, "");
+      assert.equal(
+        await page.$eval("#images-stripped-notice", (el) =>
+          el.classList.contains("hidden"),
+        ),
+        true,
+      );
+    } finally {
+      convertAnswer = defaultConvert;
+    }
+    await context.close();
+  },
+);
+
+test(
+  "RPF2.1-4: the post limit counts the text as the box posts it (CRLF as LF)",
+  { skip },
+  async () => {
+    const { page, context } = await openDashboard();
+    // 1,000,500 bytes with 1,000 CRLF line ends: 999,500 bytes once posted.
+    const line = `${"a".repeat(998)}\r\n`;
+    const text = line.repeat(1000) + "b".repeat(500);
+    assert.equal(Buffer.byteLength(text), 1_000_500);
+    await page.setInputFiles("#post-file", {
+      name: "crlf.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from(text),
+    });
+    await page.waitForFunction(() =>
+      /^Loaded/.test(document.getElementById("file-status").textContent),
+    );
+    assert.deepEqual(await status(page), {
+      text: "Loaded 999,500 characters from crlf.md",
+      error: false,
+    });
+    assert.equal((await content(page)).length, 999_500);
+    // The nearest case: the same text with LF line ends and 501 more bytes is over.
+    await page.fill("#post-content", "");
+    await page.setInputFiles("#post-file", {
+      name: "over.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from("a".repeat(1_000_001)),
+    });
+    await page.waitForFunction(() =>
+      /^over\.md is too large/.test(
+        document.getElementById("file-status").textContent,
+      ),
+    );
+    await context.close();
+  },
+);
+
+test(
+  "RPF2.1-3: a file that is not text does not replace typed text; UTF-16 without a byte-order mark is caught",
+  { skip },
+  async () => {
+    const { page, context } = await openDashboard();
+    await page.fill("#post-content", "my typed draft");
+    await page.setInputFiles("#post-file", {
+      name: "book.epub",
+      mimeType: "application/epub+zip",
+      buffer: Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0xfe, 0x00]),
+    });
+    await page.waitForFunction(() =>
+      document.getElementById("file-status").classList.contains("is-error"),
+    );
+    assert.deepEqual(await status(page), {
+      text: "book.epub was not loaded. This file does not look like UTF-8 text: some bytes could not be read (shown as \uFFFD) or are NUL characters, as in UTF-16 without a byte-order mark. Save it as UTF-8 and pick it again. The text box is unchanged.",
+      error: true,
+    });
+    assert.equal(await content(page), "my typed draft");
+
+    // UTF-16 with no byte-order mark: valid UTF-8, but NUL after every letter.
+    await page.fill("#post-content", "");
+    await page.setInputFiles("#post-file", {
+      name: "wide-nobom.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from("Hello world", "utf16le"),
+    });
+    await page.waitForFunction(() =>
+      /^Loaded/.test(document.getElementById("file-status").textContent),
+    );
+    const s = await status(page);
+    assert.equal(s.error, true);
+    assert.match(s.text, /^Loaded 22 characters from wide-nobom\.md\. This file does not look like UTF-8 text/);
+
+    // The nearest case: a good file still replaces typed text, as before.
+    await page.fill("#post-content", "my typed draft");
+    await page.setInputFiles("#post-file", {
+      name: "good.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from("# good"),
+    });
+    await page.waitForFunction(() =>
+      /^Loaded/.test(document.getElementById("file-status").textContent),
+    );
+    assert.equal(await content(page), "# good");
     await context.close();
   },
 );
