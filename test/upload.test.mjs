@@ -47,15 +47,32 @@ const TYPES = {
   ".js": "text/javascript",
   ".css": "text/css",
 };
-const server = createServer((req, res) => {
+// /api/convert/docx answers with whatever the test sets here, once the test
+// lets it (a held conversion is how a slow one is made, with no timer).
+let convertAnswer = async () => ({
+  status: 200,
+  body: { markdown: "FROM DOCX", title: "", imagesStripped: false },
+});
+const server = createServer(async (req, res) => {
   const url = req.url.split("?")[0];
   if (url === "/api/auth/me") {
     res.setHeader("content-type", "application/json");
     return res.end(JSON.stringify({ email: "a@example.com", is_admin: false }));
   }
+  if (url === "/api/posts" && req.method === "POST") {
+    res.setHeader("content-type", "application/json");
+    return res.end(JSON.stringify({ id: "abc123", url: "/p/abc123" }));
+  }
   if (url === "/api/posts") {
     res.setHeader("content-type", "application/json");
     return res.end(JSON.stringify({ posts: [] }));
+  }
+  if (url === "/api/convert/docx") {
+    for await (const chunk of req) void chunk; // read the upload
+    const { status, body, type = "application/json" } = await convertAnswer();
+    res.statusCode = status;
+    res.setHeader("content-type", type);
+    return res.end(typeof body === "string" ? body : JSON.stringify(body));
   }
   if (url === "/hw-events.js") {
     res.setHeader("content-type", "text/javascript");
@@ -182,9 +199,10 @@ test(
     assert.equal(await content(page), ownerText);
     const s = await status(page);
     assert.equal(s.error, false);
+    // Characters as a reader counts them: each of the 200 emojis is one.
     assert.equal(
       s.text,
-      `Loaded ${ownerText.length.toLocaleString("en-US")} characters from Yasam_Krizleri_-_Bir_Sohbet.md`,
+      `Loaded ${[...ownerText].length.toLocaleString("en-US")} characters from Yasam_Krizleri_-_Bir_Sohbet.md`,
     );
     assert.equal(
       await page.inputValue("#post-title"),
@@ -245,7 +263,7 @@ test(
 );
 
 test(
-  "an unsupported type and a file over the 1 MB post limit print errors before reading",
+  "an unsupported type and a file over the 1 MB post limit print errors",
   { skip },
   async () => {
     const { page, context } = await openDashboard();
@@ -262,6 +280,7 @@ test(
       /^photo\.png is not a supported file type \(image\/png\)\. Pick a \.md or \.docx file\.$/,
     );
 
+    // Over the limit once read: refused, and the text box is left alone.
     await page.setInputFiles("#post-file", {
       name: "big.md",
       mimeType: "text/markdown",
@@ -273,9 +292,356 @@ test(
       ),
     );
     assert.deepEqual(await status(page), {
-      text: "big.md is too large: 1,000,001 bytes; the limit is 1,000,000 bytes (1 MB).",
+      text: "big.md is too large: its text is 1,000,001 bytes in UTF-8; the post limit is 1,000,000 bytes (1 MB).",
       error: true,
     });
+    assert.equal(await content(page), "");
+
+    // Too large to fit even as UTF-16: refused before it is read.
+    await page.evaluate(() => {
+      window.__reads = 0;
+      const real = FileReader.prototype.readAsText;
+      FileReader.prototype.readAsText = function (...args) {
+        window.__reads++;
+        return real.apply(this, args);
+      };
+    });
+    await page.setInputFiles("#post-file", {
+      name: "huge.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.alloc(2_000_003, "a"),
+    });
+    await page.waitForFunction(() =>
+      /^huge\.md is too large/.test(
+        document.getElementById("file-status").textContent,
+      ),
+    );
+    assert.deepEqual(await status(page), {
+      text: "huge.md is too large: 2,000,003 bytes; the post limit is 1,000,000 bytes (1 MB) of text.",
+      error: true,
+    });
+    assert.equal(await page.evaluate(() => window.__reads), 0);
+    await context.close();
+  },
+);
+
+test(
+  "R-UP.1-1: text files without a known extension or type are read again; plainly binary ones are not",
+  { skip },
+  async () => {
+    const { page, context } = await openDashboard();
+    const readable = [
+      { name: "README", mimeType: "" },
+      { name: "notes.mkd", mimeType: "" },
+      { name: "notes.mdown", mimeType: "" },
+      { name: "notes.text", mimeType: "" },
+      { name: "notes.markdown", mimeType: "text/x-markdown" },
+      { name: "notes.csv", mimeType: "text/csv" },
+      { name: "notes.md", mimeType: "text/markdown" },
+    ];
+    for (const { name, mimeType } of readable) {
+      await page.fill("#post-content", "");
+      await page.setInputFiles("#post-file", {
+        name,
+        mimeType,
+        buffer: Buffer.from(`# ${name}\n`),
+      });
+      await page.waitForFunction(
+        (n) =>
+          document.getElementById("file-status").textContent ===
+          `Loaded ${n.length + 3} characters from ${n}`,
+        name,
+      );
+      assert.equal(await content(page), `# ${name}\n`, name);
+      assert.equal((await status(page)).error, false, name);
+    }
+    const binary = [
+      { name: "doc.pdf", mimeType: "application/pdf" },
+      { name: "a.zip", mimeType: "application/zip" },
+      { name: "clip.mp4", mimeType: "video/mp4" },
+      { name: "old.doc", mimeType: "application/msword" },
+      { name: "sheet.xlsx", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
+    ];
+    for (const { name, mimeType } of binary) {
+      await page.fill("#post-content", "kept");
+      await page.setInputFiles("#post-file", {
+        name,
+        mimeType,
+        buffer: Buffer.from("x"),
+      });
+      await page.waitForFunction(
+        (n) =>
+          document
+            .getElementById("file-status")
+            .textContent.startsWith(`${n} is not a supported file type`),
+        name,
+      );
+      assert.equal((await status(page)).error, true, name);
+      assert.equal(await content(page), "kept", name);
+    }
+    await context.close();
+  },
+);
+
+test(
+  "R-UP.1-2: a file not in UTF-8 is loaded with a warning; UTF-16 that fits is read",
+  { skip },
+  async () => {
+    const { page, context } = await openDashboard();
+    // "Açık" in Windows-1254 (Turkish "ANSI"): ç is 0xE7, ı is 0xFD.
+    await page.setInputFiles("#post-file", {
+      name: "latin.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from([0x41, 0xe7, 0xfd, 0x6b]),
+    });
+    await page.waitForFunction(() =>
+      /^Loaded/.test(document.getElementById("file-status").textContent),
+    );
+    assert.deepEqual(await status(page), {
+      text: "Loaded 4 characters from latin.md. This file is not in UTF-8, so some characters were replaced with \uFFFD. Save it as UTF-8 and pick it again.",
+      error: true,
+    });
+    assert.equal(await content(page), "A\uFFFD\uFFFDk");
+
+    // 1,000,000 such bytes become 3,000,000 bytes of text: refused, and both said.
+    await page.fill("#post-content", "");
+    await page.setInputFiles("#post-file", {
+      name: "latin-big.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.alloc(1_000_000, 0xe7),
+    });
+    await page.waitForFunction(() =>
+      /^latin-big\.md is too large/.test(
+        document.getElementById("file-status").textContent,
+      ),
+    );
+    assert.deepEqual(await status(page), {
+      text: "latin-big.md is too large: its text is 3,000,000 bytes in UTF-8; the post limit is 1,000,000 bytes (1 MB). This file is not in UTF-8, so some characters were replaced with \uFFFD. Save it as UTF-8 and pick it again.",
+      error: true,
+    });
+    assert.equal(await content(page), "");
+
+    // UTF-16 with a byte-order mark, 1,500,002 bytes: 750,000 characters, fits.
+    const text = "ab".repeat(375_000);
+    await page.setInputFiles("#post-file", {
+      name: "wide.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]),
+    });
+    await page.waitForFunction(() =>
+      /^Loaded/.test(document.getElementById("file-status").textContent),
+    );
+    assert.deepEqual(await status(page), {
+      text: "Loaded 750,000 characters from wide.md",
+      error: false,
+    });
+    assert.equal((await content(page)).length, 750_000);
+    await context.close();
+  },
+);
+
+test(
+  "R-UP.1-3: a slow Word conversion that answers after a later pick changes nothing",
+  { skip },
+  async () => {
+    const { page, context } = await openDashboard();
+    let release;
+    const held = new Promise((r) => (release = r));
+    let arrived;
+    const converting = new Promise((r) => (arrived = r));
+    convertAnswer = async () => {
+      arrived();
+      await held;
+      return {
+        status: 200,
+        body: { markdown: "FROM DOCX", title: "Docx title", imagesStripped: true },
+      };
+    };
+    // Note when the page's fetch of the conversion has its answer, so the test
+    // can wait for that instead of for time. What the page does with it runs
+    // in the microtasks that follow, before the next check of the condition.
+    await page.evaluate(() => {
+      const real = window.fetch;
+      window.fetch = async (...args) => {
+        const res = await real(...args);
+        if (String(args[0]).includes("/api/convert/docx")) {
+          await res.clone().text(); // the whole body has arrived
+          window.__convertAnswered = true;
+        }
+        return res;
+      };
+    });
+    try {
+      await page.setInputFiles("#post-file", {
+        name: "slow.docx",
+        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        buffer: Buffer.from("PK fake docx"),
+      });
+      await converting;
+      assert.equal(
+        await page.$eval("#file-converting", (el) => el.classList.contains("hidden")),
+        false,
+      );
+      await page.setInputFiles("#post-file", {
+        name: "quick.md",
+        mimeType: "text/markdown",
+        buffer: Buffer.from("FROM MD"),
+      });
+      await page.waitForFunction(() =>
+        /^Loaded/.test(document.getElementById("file-status").textContent),
+      );
+      // The later pick hid "Converting…" for the earlier one.
+      assert.equal(
+        await page.$eval("#file-converting", (el) => el.classList.contains("hidden")),
+        true,
+      );
+      // Let the conversion answer, and wait until the page has read it.
+      release();
+      await page.waitForFunction(() => window.__convertAnswered === true);
+      assert.equal(await content(page), "FROM MD");
+      assert.deepEqual(await status(page), {
+        text: "Loaded 7 characters from quick.md",
+        error: false,
+      });
+      assert.equal(await page.inputValue("#post-title"), "quick");
+      assert.equal(
+        await page.$eval("#images-stripped-notice", (el) => el.classList.contains("hidden")),
+        true,
+      );
+    } finally {
+      convertAnswer = async () => ({
+        status: 200,
+        body: { markdown: "FROM DOCX", title: "", imagesStripped: false },
+      });
+    }
+
+    // The nearest case: a conversion with no later pick still fills the page.
+    await page.fill("#post-content", "");
+    await page.fill("#post-title", "");
+    await page.setInputFiles("#post-file", {
+      name: "alone.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: Buffer.from("PK fake docx"),
+    });
+    await page.waitForFunction(() =>
+      /^Loaded/.test(document.getElementById("file-status").textContent),
+    );
+    assert.equal(await content(page), "FROM DOCX");
+    assert.equal(
+      await page.$eval("#file-converting", (el) => el.classList.contains("hidden")),
+      true,
+    );
+    await context.close();
+  },
+);
+
+test(
+  "R-UP.1-5: a Word file over 4.5 MB is refused before upload; the platform's 413 reads as too large",
+  { skip },
+  async () => {
+    const { page, context } = await openDashboard();
+    let uploads = 0;
+    page.on("request", (r) => {
+      if (r.url().endsWith("/api/convert/docx")) uploads++;
+    });
+    await page.setInputFiles("#post-file", {
+      name: "big.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: Buffer.alloc(4_500_001, 1),
+    });
+    await page.waitForFunction(() =>
+      document.getElementById("file-status").classList.contains("is-error"),
+    );
+    assert.deepEqual(await status(page), {
+      text: "big.docx is too large: 4,500,001 bytes; the limit for a Word document is 4,500,000 bytes (4.5 MB).",
+      error: true,
+    });
+    assert.equal(uploads, 0);
+
+    convertAnswer = async () => ({
+      status: 413,
+      type: "text/plain",
+      body: "Payload Too Large",
+    });
+    try {
+      await page.setInputFiles("#post-file", {
+        name: "edge.docx",
+        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        buffer: Buffer.alloc(1000, 1),
+      });
+      await page.waitForFunction(() =>
+        /^edge\.docx:/.test(document.getElementById("file-status").textContent),
+      );
+      assert.deepEqual(await status(page), {
+        text: "edge.docx: The Word document is too large to convert; the limit is 4.5 MB.",
+        error: true,
+      });
+      assert.equal(uploads, 1);
+    } finally {
+      convertAnswer = async () => ({
+        status: 200,
+        body: { markdown: "FROM DOCX", title: "", imagesStripped: false },
+      });
+    }
+    await context.close();
+  },
+);
+
+test(
+  "R-UP.1-7: sizes are rounded before the unit is picked",
+  { skip },
+  async () => {
+    const { page, context } = await openDashboard();
+    const sizes = await page.evaluate(() =>
+      [999, 1000, 999_949, 999_950, 999_999, 1_000_000, 4_500_000].map(
+        // formatBytes is a global of the page's classic script.
+        // eslint-disable-next-line no-undef
+        (n) => formatBytes(n),
+      ),
+    );
+    assert.deepEqual(sizes, [
+      "999 bytes",
+      "1 KB",
+      "999.9 KB",
+      "1 MB",
+      "1 MB",
+      "1 MB",
+      "4.5 MB",
+    ]);
+    await context.close();
+  },
+);
+
+test(
+  "R-UP.1-8: after Publish, the images-stripped notice is hidden",
+  { skip },
+  async () => {
+    const { page, context } = await openDashboard();
+    convertAnswer = async () => ({
+      status: 200,
+      body: { markdown: "# With pictures", title: "Pictures", imagesStripped: true },
+    });
+    try {
+      await page.setInputFiles("#post-file", {
+        name: "pictures.docx",
+        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        buffer: Buffer.from("PK fake docx"),
+      });
+      await page.waitForFunction(() =>
+        /^Loaded/.test(document.getElementById("file-status").textContent),
+      );
+    } finally {
+      convertAnswer = async () => ({
+        status: 200,
+        body: { markdown: "FROM DOCX", title: "", imagesStripped: false },
+      });
+    }
+    const notice = () =>
+      page.$eval("#images-stripped-notice", (el) => el.classList.contains("hidden"));
+    assert.equal(await notice(), false);
+    await page.click("#post-btn");
+    await page.waitForSelector("#success-box:not(.hidden)");
+    assert.equal(await notice(), true);
     assert.equal(await content(page), "");
     await context.close();
   },
@@ -337,6 +703,31 @@ test(
       text: "The file picker was closed without a file.",
       error: true,
     });
+    await context.close();
+  },
+);
+
+test(
+  "R-UP.1-4: closing the picker after a load is not an error, and the text stays",
+  { skip },
+  async () => {
+    const { page, context } = await openDashboard();
+    await page.setInputFiles("#post-file", {
+      name: "notes.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from("# kept"),
+    });
+    await page.waitForFunction(() =>
+      /^Loaded/.test(document.getElementById("file-status").textContent),
+    );
+    await page.$eval("#post-file", (el) =>
+      el.dispatchEvent(new Event("cancel")),
+    );
+    assert.deepEqual(await status(page), {
+      text: "The file picker was closed without a file. The text box is unchanged.",
+      error: false,
+    });
+    assert.equal(await content(page), "# kept");
     await context.close();
   },
 );

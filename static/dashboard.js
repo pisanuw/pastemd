@@ -151,11 +151,26 @@ document.getElementById("api-token-btn").addEventListener("click", async (e) => 
 // Safari and every browser on iOS, replace the open picker's chooser while the
 // picker still answers to the old one, so the picked file was dropped and no
 // change event fired. Every outcome below prints in #file-status.
-const MAX_TEXT_BYTES = 1_000_000; // the post limit, MAX_CONTENT_BYTES in netlify/functions/posts.mjs
-const MAX_DOCX_BYTES = 10 * 1024 * 1024; // MAX_FILE_BYTES in netlify/functions/convert.mjs
-const TEXT_NAME = /\.(md|markdown|txt)$/i;
+// The post limit counts the UTF-8 bytes of the text (MAX_CONTENT_BYTES in
+// netlify/functions/posts.mjs), so it is checked on the text once read. A file
+// larger than twice that is not read at all: the readers below decode UTF-8 or,
+// after a byte-order mark, UTF-16, and UTF-16 takes at least 2 bytes for each
+// byte the same text takes in UTF-8.
+const MAX_TEXT_BYTES = 1_000_000;
+const MAX_TEXT_FILE_BYTES = 2 * MAX_TEXT_BYTES + 2;
+// A Word file goes to /api/convert/docx as the request body. Netlify answered
+// a 5.2 MB body with its own 413 before the function ran, while 4.7 MB reached
+// it (probe of 6 December, R-UP.1-5); 4,500,000 bytes leaves room for the
+// multipart wrapping. MAX_FILE_BYTES in netlify/functions/convert.mjs is the same.
+const MAX_DOCX_BYTES = 4_500_000;
 const DOCX_NAME = /\.docx$/i;
 const DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+// Everything else is read as text, as before 6 December (a README with no
+// extension, .mkd, .mdown, .text, text/x-markdown), except types that are
+// plainly not text. A binary file of no known type reads as text full of
+// U+FFFD and gets the not-UTF-8 warning below.
+const NOT_TEXT_TYPE =
+  /^(image|audio|video|font)\/|^application\/(pdf|zip|x-zip-compressed|gzip|x-gzip|x-tar|x-7z-compressed|vnd\.rar|x-rar-compressed|msword|vnd\.ms-|vnd\.openxmlformats-officedocument\.|vnd\.oasis\.opendocument\.|vnd\.apple\.|x-msdownload|x-apple-diskimage)/i;
 const fileInput = document.getElementById("post-file");
 const fileStatus = document.getElementById("file-status");
 const contentEl = document.getElementById("post-content");
@@ -165,13 +180,25 @@ function setFileStatus(msg, isError = false) {
   fileStatus.classList.toggle("is-error", isError);
 }
 
-// Decimal units, as the post limit is stated: 1 MB is 1,000,000 bytes.
+// Decimal units, as the post limit is stated: 1 MB is 1,000,000 bytes. The
+// unit is picked after rounding, so 999,950 bytes is "1 MB", not "1000 KB".
 function formatBytes(n) {
   const short = (x) => String(Number(x.toFixed(1)));
   if (n < 1000) return `${n} bytes`;
-  if (n < 1_000_000) return `${short(n / 1000)} KB`;
+  if (Number((n / 1000).toFixed(1)) < 1000) return `${short(n / 1000)} KB`;
   return `${short(n / 1_000_000)} MB`;
 }
+
+// Characters as a reader counts them: an emoji is one, not two UTF-16 units.
+function countChars(text) {
+  let n = 0;
+  for (let i = 0; i < text.length; i++, n++) {
+    if (text.codePointAt(i) > 0xffff) i++;
+  }
+  return n;
+}
+
+const utf8Bytes = (text) => new TextEncoder().encode(text).length;
 
 // "Yasam_Krizleri_-_Bir_Sohbet.md" → "Yasam Krizleri Bir Sohbet": - and _ become spaces,
 // runs of spaces become one.
@@ -190,51 +217,80 @@ function fillTitleFrom(name) {
 
 function fileKind(file) {
   if (DOCX_NAME.test(file.name) || file.type === DOCX_TYPE) return "docx";
-  if (TEXT_NAME.test(file.name) || file.type === "text/markdown" || file.type === "text/plain") return "md";
-  return null;
+  if (NOT_TEXT_TYPE.test(file.type)) return null;
+  return "md";
 }
 
-async function importDocx(file) {
+// Each pick or drop is one import; only the latest may touch the page, so a
+// slow Word conversion that answers after a later pick changes nothing.
+let latestImport = 0;
+const isLatest = (id) => id === latestImport;
+
+async function importDocx(file, id) {
   document.getElementById("file-converting").classList.remove("hidden");
   try {
     const formData = new FormData();
     formData.append("file", file);
     const res = await fetch("/api/convert/docx", { method: "POST", body: formData });
+    if (!isLatest(id)) return;
     if (!res.ok) {
       const d = await res.json().catch(() => ({}));
-      const msg = d.error || `Failed to convert Word document (HTTP ${res.status}).`;
+      if (!isLatest(id)) return;
+      const msg =
+        d.error ||
+        (res.status === 413
+          ? `The Word document is too large to convert; the limit is ${formatBytes(MAX_DOCX_BYTES)}.`
+          : `Failed to convert Word document (HTTP ${res.status}).`);
       showPostAlert(msg);
       setFileStatus(`${file.name}: ${msg}`, true);
       return;
     }
     const { markdown, title, imagesStripped } = await res.json();
+    if (!isLatest(id)) return;
     contentEl.value = markdown;
     const titleEl = document.getElementById("post-title");
     if (!titleEl.value) titleEl.value = title || titleFromFileName(file.name);
     if (imagesStripped) {
       document.getElementById("images-stripped-notice").classList.remove("hidden");
     }
-    setFileStatus(`Loaded ${markdown.length.toLocaleString()} characters from ${file.name}`);
+    setFileStatus(`Loaded ${countChars(markdown).toLocaleString()} characters from ${file.name}`);
     window.hintwise?.track("file_imported", { kind: "docx" });
   } catch (err) {
+    if (!isLatest(id)) return;
     const msg = `Network error converting Word document (${err?.message || err}). Please try again.`;
     showPostAlert(msg);
     setFileStatus(`${file.name}: ${msg}`, true);
   } finally {
-    document.getElementById("file-converting").classList.add("hidden");
+    if (isLatest(id)) document.getElementById("file-converting").classList.add("hidden");
   }
 }
 
-function readTextFile(file) {
+const NOT_UTF8 =
+  "This file is not in UTF-8, so some characters were replaced with \uFFFD. Save it as UTF-8 and pick it again.";
+
+function readTextFile(file, id) {
   const reader = new FileReader();
   reader.onload = () => {
+    if (!isLatest(id)) return;
     const text = typeof reader.result === "string" ? reader.result : "";
+    const garbled = text.includes("\uFFFD");
+    const bytes = utf8Bytes(text);
+    if (bytes > MAX_TEXT_BYTES) {
+      setFileStatus(
+        `${file.name} is too large: its text is ${bytes.toLocaleString()} bytes in UTF-8; the post limit is ${MAX_TEXT_BYTES.toLocaleString()} bytes (${formatBytes(MAX_TEXT_BYTES)}).${garbled ? ` ${NOT_UTF8}` : ""}`,
+        true,
+      );
+      return;
+    }
     contentEl.value = text;
     fillTitleFrom(file.name);
-    setFileStatus(`Loaded ${text.length.toLocaleString()} characters from ${file.name}`);
+    const loaded = `Loaded ${countChars(text).toLocaleString()} characters from ${file.name}`;
+    if (garbled) setFileStatus(`${loaded}. ${NOT_UTF8}`, true);
+    else setFileStatus(loaded);
     window.hintwise?.track("file_imported", { kind: "md" });
   };
   const failed = (what) => () => {
+    if (!isLatest(id)) return;
     const err = reader.error;
     const detail = err ? `${err.name}: ${err.message}` : "no error details";
     setFileStatus(`Could not read ${file.name} (${what}): ${detail}`, true);
@@ -250,7 +306,9 @@ function readTextFile(file) {
 
 // One path for a picked file and a dropped one.
 function importFile(file) {
+  const id = ++latestImport;
   document.getElementById("images-stripped-notice").classList.add("hidden");
+  document.getElementById("file-converting").classList.add("hidden");
   if (!file) {
     setFileStatus("No file was picked.", true);
     return;
@@ -268,16 +326,22 @@ function importFile(file) {
     setFileStatus(`${file.name} is empty (0 bytes). Nothing to load.`, true);
     return;
   }
-  const max = kind === "docx" ? MAX_DOCX_BYTES : MAX_TEXT_BYTES;
-  if (file.size > max) {
+  if (kind === "docx" && file.size > MAX_DOCX_BYTES) {
     setFileStatus(
-      `${file.name} is too large: ${file.size.toLocaleString()} bytes; the limit is ${max.toLocaleString()} bytes (${formatBytes(max)}).`,
+      `${file.name} is too large: ${file.size.toLocaleString()} bytes; the limit for a Word document is ${MAX_DOCX_BYTES.toLocaleString()} bytes (${formatBytes(MAX_DOCX_BYTES)}).`,
       true,
     );
     return;
   }
-  if (kind === "docx") importDocx(file);
-  else readTextFile(file);
+  if (kind === "md" && file.size > MAX_TEXT_FILE_BYTES) {
+    setFileStatus(
+      `${file.name} is too large: ${file.size.toLocaleString()} bytes; the post limit is ${MAX_TEXT_BYTES.toLocaleString()} bytes (${formatBytes(MAX_TEXT_BYTES)}) of text.`,
+      true,
+    );
+    return;
+  }
+  if (kind === "docx") importDocx(file, id);
+  else readTextFile(file, id);
 }
 
 fileInput.addEventListener("change", () => {
@@ -286,9 +350,14 @@ fileInput.addEventListener("change", () => {
   fileInput.value = "";
   importFile(file);
 });
-// Fired where supported when the picker closes without a file.
+// Fired where supported when the picker closes without a file. With text in
+// the box (a file loaded earlier, or typed), that is not a failure.
 fileInput.addEventListener("cancel", () => {
-  setFileStatus("The file picker was closed without a file.", true);
+  if (contentEl.value) {
+    setFileStatus("The file picker was closed without a file. The text box is unchanged.");
+  } else {
+    setFileStatus("The file picker was closed without a file.", true);
+  }
 });
 
 // A file dropped onto the text box goes through the same path.
@@ -379,6 +448,7 @@ document.getElementById("post-form").addEventListener("submit", async (e) => {
       // Reset form
       document.getElementById("post-form").reset();
       setFileStatus("");
+      document.getElementById("images-stripped-notice").classList.add("hidden");
 
       // Reload post list
       document.getElementById("posts-loading").classList.remove("hidden");

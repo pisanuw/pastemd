@@ -9,7 +9,10 @@ import mammoth from "mammoth";
 import { getUserFromRequest, errorResponse, log } from "./utils.mjs";
 
 const FN = "convert";
-const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+// Netlify refuses a larger request body with its own 413 before this function
+// runs (a 5.2 MB body did; 4.7 MB reached it), so the old 10 MB check could
+// never answer. The dashboard checks the same number (static/dashboard.js).
+const MAX_FILE_BYTES = 4_500_000; // 4.5 MB
 
 /**
  * Try to extract the document title from docProps/core.xml inside the .docx ZIP.
@@ -61,7 +64,7 @@ export default async function handler(req) {
   const arrayBuffer = await file.arrayBuffer();
   if (arrayBuffer.byteLength === 0) return errorResponse(400, "File is empty");
   if (arrayBuffer.byteLength > MAX_FILE_BYTES) {
-    return errorResponse(400, "File too large (max 10 MB)");
+    return errorResponse(400, "File too large (max 4.5 MB)");
   }
 
   const buffer = Buffer.from(arrayBuffer);
