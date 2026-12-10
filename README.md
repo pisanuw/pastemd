@@ -11,7 +11,10 @@ Built as a static site plus Netlify Functions, with Netlify Blobs for storage.
 - Sign in with Google OAuth or emailed magic link
 - Paste Markdown, upload `.md` / `.docx` (Word → Markdown conversion), or drop
   a file onto the text box; every upload outcome (file name and size, characters
-  loaded, or the error) prints next to the upload link
+  loaded, or the error) prints next to the upload link. Any file that is not
+  plainly binary is read as text (UTF-8, or UTF-16 with a byte-order mark), up
+  to the 1 MB post limit counted on the text; a file not in UTF-8 gets a warning.
+  Word files up to 4.5 MB (Netlify refuses larger request bodies)
 - Server-side Markdown rendering + HTML sanitization
 - Optional password protection per post
 - Dashboard to view/delete your posts
@@ -133,8 +136,8 @@ you can do via Bearer token.
 | GET    | `/api/posts/:id`                 | none     | Fetch a post (returns metadata if pwd-gated) |
 | POST   | `/api/posts/:id/verify`          | none     | Submit password for a protected post         |
 | DELETE | `/api/posts/:id`                 | required | Delete a post (owner or admin)               |
-| POST   | `/api/preview`                   | none     | Render Markdown to HTML for preview          |
-| POST   | `/api/convert/docx`              | none     | Convert an uploaded `.docx` to Markdown      |
+| POST   | `/api/preview`                   | required | Render Markdown to HTML for preview          |
+| POST   | `/api/convert/docx`              | required | Convert an uploaded `.docx` (max 4.5 MB)     |
 
 ### Programmatic posting
 
