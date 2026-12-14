@@ -280,6 +280,39 @@ describe("auth handler — Google through Supabase", () => {
     );
   });
 
+  // Review round 1, RPF2.1-2: the strict check for typed addresses is not
+  // applied to an address Google verified.
+  it("callback signs in a verified address with a Unicode domain", async () => {
+    mockSupabase({ user: googleUser({ email: "Jöhn@Müller.de" }) });
+    const res = await callback("?code=c1", { sb_pkce: "v" });
+    assert.equal(res.headers.get("location"), "/dashboard.html");
+    const tokenCookie = setCookies(res).find((c) => c.startsWith("token="));
+    const session = verifyToken(
+      tokenCookie.split(";")[0].slice("token=".length),
+    );
+    assert.equal(session.email, "jöhn@müller.de");
+  });
+
+  it("callback refuses a verified address over 254 characters, and logs why, masked", async () => {
+    const long = `${"a".repeat(64)}@${"b".repeat(186)}.com`;
+    assert.equal(long.length, 255);
+    mockSupabase({ user: googleUser({ email: long }) });
+    const lines = [];
+    const realLog = console.log;
+    console.log = (l) => lines.push(String(l));
+    let res;
+    try {
+      res = await callback("?code=c1", { sb_pkce: "v" });
+    } finally {
+      console.log = realLog;
+    }
+    assert.equal(res.headers.get("location"), "/?error=google-auth-failed");
+    const line = lines.find((l) => l.includes("refused by the address check"));
+    assert.ok(line, lines.join("\n"));
+    assert.equal(JSON.parse(line).email, `a***@${"b".repeat(186)}.com`);
+    assert.ok(!lines.some((l) => l.includes("has no Google-verified email")));
+  });
+
   it("callback still signs in when the platform profile call fails", async () => {
     globalThis.fetch = async (url) => {
       if (String(url).includes("/auth/v1/token"))
