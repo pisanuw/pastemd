@@ -9,7 +9,7 @@ const PAGES = ["index.html", "dashboard.html", "post.html", "admin.html", "email
 
 test("the footer is footerHtml('paste-md'), byte for byte", () => {
   assert.equal(createHash("sha256").update(SITE_FOOTER_HTML).digest("hex"), SITE_FOOTER_SHA256);
-  assert.equal(SITE_FOOTER_SHA256, "e2e23ee8532b9117360b78d0961ce3a09685f302b98ea3b0957bb6ccb1afa08f");
+  assert.equal(SITE_FOOTER_SHA256, "beb51e8589e88349582b74b6b830f5af072c1d5ae92277803f516d7e50d68b91");
   assert.ok(SITE_FOOTER_HTML.includes("mailto:builder@hintwise.org?subject=Project%20idea%20(via%20paste-md)"));
 });
 
