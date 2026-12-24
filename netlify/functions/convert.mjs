@@ -71,7 +71,13 @@ export default async function handler(req) {
 
   let result;
   try {
-    result = await mammoth.convertToMarkdown({ buffer });
+    // A .docx can carry its own style map, and mammoth reads it by default. Its
+    // tokenizer's cost grows faster than the map's length, so one upload could
+    // hold the function. Word never writes such a map, so it is not read.
+    result = await mammoth.convertToMarkdown(
+      { buffer },
+      { includeEmbeddedStyleMap: false },
+    );
   } catch (err) {
     log("error", FN, "mammoth conversion failed", { error: err.message });
     return errorResponse(422, "Could not read the Word document. Please check the file is a valid .docx.");
